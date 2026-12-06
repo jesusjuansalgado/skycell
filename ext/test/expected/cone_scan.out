@@ -670,7 +670,7 @@ SELECT count(*) FROM cs_cat WHERE point('ICRS', ra, dec) <@ polygon('ICRS', 10, 
  Aggregate
    ->  Index Scan using cs_cat_expr on cs_cat
          Index Cond: ((skycell_ang2cell((ra)::double precision, "dec") >= '1394427034624589824'::bigint) AND (skycell_ang2cell((ra)::double precision, "dec") <= '1401745384019066879'::bigint))
-         Filter: skycell_in_region(point('ICRS'::text, (ra)::double precision, "dec"), 'POLYGON ICRS 10 20 12 20 12 22 10 22'::skyregion, '0.0427828298060679'::double precision)
+         Filter: skycell_in_region(point('ICRS'::text, (ra)::double precision, "dec"), 'POLYGON ICRS 10 20 12 20 12 22 10 22'::skyregion, '0.0427828298060683'::double precision)
 (4 rows)
 
 RESET skycell.custom_scan;
