@@ -87,7 +87,8 @@ SELECT r && circle('ICRS', 90.4, 0, 0.05) AS in_lens,                -- t
 FROM (SELECT skycell_intersection(circle('ICRS', 90, 0, 1), circle('ICRS', 90.8, 0, 1)) AS r,
              region('UNION ICRS (CIRCLE 70 0 1 POLYGON 71 -1 73 -1 72 1)') AS u) t;
 
--- AREA and CENTROID: integrated over cells, against what is known exactly.
+-- AREA and CENTROID: exact where the pieces are disjoint or nested, integrated
+-- over cells where they overlap; against what is known exactly.
 -- An annulus is its circles' difference; a union and an intersection add up
 -- to their pieces; a lens of equal circles is centred on the great-circle
 -- midpoint of their centres; a NOT is exact, and points the other way
@@ -108,6 +109,22 @@ FROM (SELECT circle('ICRS', 10, 20, 1) AS a, circle('ICRS', 11, 20, 1) AS b,
 -- an empty composite has area 0 and no centroid
 SELECT area(skycell_intersection(circle('ICRS', 0, 0, 1), circle('ICRS', 90, 0, 1))) AS empty_area;
 SELECT centroid(skycell_intersection(circle('ICRS', 0, 0, 1), circle('ICRS', 90, 0, 1)));  -- error
+
+-- disjoint or nested pieces are measured exactly, however far apart: a row of
+-- 16 detectors (0.0178 deg boxes, 0.0014 deg gaps), two boxes 10 deg apart,
+-- a field less an inner mask, an intersection with an operand inside the
+-- other, and two equal circles centred on the midpoint of their centres
+SELECT abs(area(region('UNION ICRS (' || string_agg(format('BOX %s 0 0.0178 0.0178', 100 + k * 0.0192), ' ') || ')'))
+           / (16 * area(box(100, 0, 0.0178, 0.0178))) - 1) < 1e-12 AS detector_row
+FROM generate_series(0, 15) k;
+SELECT abs(area(region('UNION ICRS (BOX 100 0 0.0178 0.0178 BOX 110.0178 0 0.0178 0.0178)'))
+           / (2 * area(box(100, 0, 0.0178, 0.0178))) - 1) < 1e-12 AS far_apart,
+       abs(area(region('DIFFERENCE ICRS (BOX 150 2.2 0.05 0.05 CIRCLE 150 2.2 0.004)'))
+           / (area(box(150, 2.2, 0.05, 0.05)) - area(circle(150, 2.2, 0.004))) - 1) < 1e-12 AS masked_field,
+       abs(area(region('INTERSECTION ICRS (BOX 150 2.2 0.05 0.05 CIRCLE 150 2.2 0.004)'))
+           / area(circle(150, 2.2, 0.004)) - 1) < 1e-12 AS nested_intersection,
+       distance(centroid(region('UNION ICRS (CIRCLE 10 20 0.1 CIRCLE 30 20 0.1)')),
+                point('ICRS', 20, 20.283559454529712)) < 1e-6 AS disjoint_centre;
 
 -- a constant composite on the catalogue index -------------------------
 CREATE TABLE ccat AS

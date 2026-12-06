@@ -50,12 +50,18 @@ rows. Run against v0.42, it flags v0.44's regression (1.21 [1.13, 1.30]).
   regions means they overlap, a point of the first outside the second means
   it is not contained, and every non-empty region holds itself
   (`SC_SELFTEST_PAIRS=1 SC_SELFTEST_NPAIR=20000` runs only these, more of
-  them: 0 wrong in 20,000). Then AREA and CENTROID of 300 composites against
-  what shares none of their code: a circle's area and moment in closed form,
-  annuli, inclusion–exclusion (A + B = A ∪ B + A ∩ B) for circles and for a
-  polygon with its exact area, and a union against its complement; each within
-  the bounds the integration reports (`SC_SELFTEST_INT=1`, with
-  `SC_SELFTEST_NINT`, runs only these). Current run: **0 false negatives**.
+  them: 0 wrong in 20,000). Then AREA and CENTROID of 300 composites, as the
+  SQL functions compute them, against what shares none of their code: a
+  circle's area and moment in closed form, annuli, inclusion–exclusion
+  (A + B = A ∪ B + A ∩ B) for circles and for a polygon with its exact area,
+  and a union against its complement; each within the bounds reported. Then
+  300 random composites up to three deep against brute-force integration of
+  the same region, within both bounds, and 88 cases that must be exact: rows
+  of 2 to 16 detector boxes at gaps of 0.0014° to 10°, a field less an inner
+  mask, an intersection with an operand inside the other, disjoint cones
+  (area and moment), and a far piece beside an overlapping pair
+  (`SC_SELFTEST_INT=1`, with `SC_SELFTEST_NINT` and `SC_SELFTEST_NMEAS`, runs
+  only these). Current run: **0 false negatives**.
 
 **SQL regression** — `make installcheck` in `ext/`, against a running server:
 
