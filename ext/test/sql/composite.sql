@@ -87,23 +87,24 @@ SELECT r && circle('ICRS', 90.4, 0, 0.05) AS in_lens,                -- t
 FROM (SELECT skycell_intersection(circle('ICRS', 90, 0, 1), circle('ICRS', 90.8, 0, 1)) AS r,
              region('UNION ICRS (CIRCLE 70 0 1 POLYGON 71 -1 73 -1 72 1)') AS u) t;
 
--- AREA and CENTROID: exact where the pieces are disjoint or nested, integrated
--- over cells where they overlap; against what is known exactly.
+-- AREA and CENTROID: exact, from the set operations where they decide it and
+-- from the boundary where pieces overlap; against what is known exactly.
 -- An annulus is its circles' difference; a union and an intersection add up
 -- to their pieces; a lens of equal circles is centred on the great-circle
--- midpoint of their centres; a NOT is exact, and points the other way
-SELECT abs(area(r) - (area(circle('ICRS', 10, 20, 1)) - area(circle('ICRS', 10, 20, 0.5)))) / area(r) < 1e-3 AS annulus_area,
-       distance(centroid(r), point('ICRS', 10, 20)) < 1e-3 AS annulus_centre
+-- midpoint of their centres, by symmetry; a NOT is exact, and points the
+-- other way
+SELECT abs(area(r) - (area(circle('ICRS', 10, 20, 1)) - area(circle('ICRS', 10, 20, 0.5)))) / area(r) < 1e-12 AS annulus_area,
+       distance(centroid(r), point('ICRS', 10, 20)) < 1e-9 AS annulus_centre
 FROM (SELECT region('DIFFERENCE ICRS (CIRCLE 10 20 1 CIRCLE 10 20 0.5)') AS r) t;
 SELECT abs(area(skycell_union(a, b)) + area(skycell_intersection(a, b)) - area(a) - area(b))
-         / (area(a) + area(b)) < 1e-3 AS inclusion_exclusion,
+         / (area(a) + area(b)) < 1e-12 AS inclusion_exclusion,
        abs(area(skycell_union(p, a)) + area(skycell_intersection(p, a)) - area(p) - area(a))
-         / (area(p) + area(a)) < 1e-3 AS with_a_polygon,
-       distance(centroid(skycell_intersection(a, b)), point('ICRS', 10.5, 20.00068)) < 1e-3 AS lens_centre,
+         / (area(p) + area(a)) < 1e-12 AS with_a_polygon,
+       distance(centroid(skycell_intersection(a, b)), point('ICRS', 10.5, 20.000701191637464)) < 1e-9 AS lens_centre,
        distance(centroid(region('DIFFERENCE ICRS (CIRCLE 10 20 1 CIRCLE 10.3 20 0.5)')), point('ICRS', 10, 20)) > 0.05 AS hole_pulls_away,
        round(area(skycell_not(a))::numeric, 6) = round((41252.961249419271 - area(a))::numeric, 6) AS not_area,
        distance(centroid(skycell_not(a)), point('ICRS', 190, -20)) < 1e-9 AS not_centre,
-       abs(area(skycell_not(skycell_union(a, b))) - (41252.961249419271 - area(skycell_union(a, b)))) < 1e-2 AS not_union
+       abs(area(skycell_not(skycell_union(a, b))) - (41252.961249419271 - area(skycell_union(a, b)))) < 1e-9 AS not_union
 FROM (SELECT circle('ICRS', 10, 20, 1) AS a, circle('ICRS', 11, 20, 1) AS b,
              polygon('ICRS', 10,19, 12,19, 12,21, 10,21) AS p) t;
 -- an empty composite has area 0 and no centroid
@@ -125,6 +126,64 @@ SELECT abs(area(region('UNION ICRS (BOX 100 0 0.0178 0.0178 BOX 110.0178 0 0.017
            / area(circle(150, 2.2, 0.004)) - 1) < 1e-12 AS nested_intersection,
        distance(centroid(region('UNION ICRS (CIRCLE 10 20 0.1 CIRCLE 30 20 0.1)')),
                 point('ICRS', 20, 20.283559454529712)) < 1e-6 AS disjoint_centre;
+
+-- overlapping pieces are measured exactly too, from their boundary (0.60).
+-- Two 0.01, 0.1 and 1 deg boxes shifted by half a side, against the polygon
+-- their overlap is (its corners by clipping, outside skycell); the same
+-- boxes' intersection and difference, two boxes shifted in RA only; the
+-- union and intersection add up to the boxes (1e-12, where cells gave 1e-3)
+SELECT s AS side, abs(area(u) / (area(a) + area(b) - area(o)) - 1) < 1e-9 AS union_exact,
+       abs(area(skycell_intersection(a, b)) / area(o) - 1) < 1e-9 AS intersection_exact,
+       abs(area(skycell_difference(a, b)) / (area(a) - area(o)) - 1) < 1e-9 AS difference_exact,
+       abs(area(u) + area(skycell_intersection(a, b)) - area(a) - area(b)) < 1e-12 * area(a) AS adds_up
+FROM (VALUES (0.01, 'POLYGON ICRS 100.00500000001905 0 100.00500000001905 0.0050000000000000001 99.999999999961923 0.0050000000190385888 100 0'),
+             (0.1, 'POLYGON ICRS 100.0500000190386 0 100.0500000190386 0.050000000000000002 99.99999996192279 0.050000019038599613 100 0'),
+             (1.0, 'POLYGON ICRS 100.50001903919286 0 100.50001903919286 0.50000000000000001 99.999961919439184 0.50001903967606938 100 0')) v(s, overlap),
+LATERAL (SELECT box(100, 0, s, s) AS a, box(100 + s / 2, s / 2, s, s) AS b, region(overlap) AS o) q,
+LATERAL (SELECT skycell_union(a, b) AS u) w;
+SELECT abs(area(region('UNION ICRS (BOX 100 0 0.1 0.1 BOX 100.05 0 0.1 0.1)'))
+           / (2 * area(box(100, 0, 0.1, 0.1))
+              - area(region('POLYGON ICRS 100.02499999999791 -0.050000014278953109 100.0500000190386 -0.050000000000000002 '
+                            '100.0500000190386 0.050000000000000002 100.02499999999791 0.050000014278953109 '
+                            '99.999999980961405 0.050000000000000005 99.999999980961405 -0.050000000000000005'))) - 1) < 1e-9 AS ra_shift;
+-- two 0.1 deg circles 0.05, 0.1 and 0.15 deg apart, against the spherical
+-- lens (half-angle and l'Huilier formulas); the centroid of the pair is
+-- midway between them, by symmetry
+SELECT d AS sep, abs(area(u) / ((2 * cap - lens) * (180 / pi()) ^ 2) - 1) < 1e-9 AS union_lens,
+       abs(area(skycell_intersection(circle(100, 0, 0.1), circle(100 + d, 0, 0.1)))
+           / (lens * (180 / pi()) ^ 2) - 1) < 1e-9 AS lens,
+       distance(centroid(u), point('ICRS', 100 + d / 2, 0)) < 1e-9 AS union_centre
+FROM unnest(ARRAY[0.05, 0.1, 0.15]) d,
+LATERAL (SELECT radians(0.1) AS r, radians(d) AS c, region(format('UNION ICRS (CIRCLE 100 0 0.1 CIRCLE %s 0 0.1)', 100 + d)) AS u) q,
+LATERAL (SELECT (2 * r + c) / 2 AS s, 4 * pi() * sin(r / 2) ^ 2 AS cap) h,
+LATERAL (SELECT 8 * sin(r / 2) ^ 2 * 2 * atan2(sqrt(sin(s - r) * sin(s - c)), sqrt(sin(s) * sin(s - r)))
+                - 8 * atan(sqrt(tan(s / 2) * tan((s - r) / 2) ^ 2 * tan((s - c) / 2))) AS lens) l;
+-- three overlapping beams: inclusion-exclusion with the triple overlap; a
+-- tiling of four boxes sharing edges is their sum; a tile less a mask
+-- straddling its edge is the tile less their overlap
+SELECT abs(area(region('UNION ICRS (CIRCLE 10 20 0.05 CIRCLE 10.08 20 0.05 CIRCLE 10.04 20.07 0.05)'))
+           - (3 * area(circle(10, 20, 0.05))
+              - area(region('INTERSECTION ICRS (CIRCLE 10 20 0.05 CIRCLE 10.08 20 0.05)'))
+              - area(region('INTERSECTION ICRS (CIRCLE 10 20 0.05 CIRCLE 10.04 20.07 0.05)'))
+              - area(region('INTERSECTION ICRS (CIRCLE 10.08 20 0.05 CIRCLE 10.04 20.07 0.05)'))
+              + area(region('INTERSECTION ICRS (CIRCLE 10 20 0.05 CIRCLE 10.08 20 0.05 CIRCLE 10.04 20.07 0.05)'))))
+       < 1e-12 * area(circle(10, 20, 0.05)) AS beams,
+       abs(area(region('UNION ICRS (POLYGON 50 10 50.1 10 50.1 10.1 50 10.1 POLYGON 50.1 10 50.2 10 50.2 10.1 50.1 10.1 '
+                       'POLYGON 50 10.1 50.1 10.1 50.1 10.2 50 10.2 POLYGON 50.1 10.1 50.2 10.1 50.2 10.2 50.1 10.2)'))
+           / (area(polygon('ICRS', 50,10, 50.1,10, 50.1,10.1, 50,10.1)) + area(polygon('ICRS', 50.1,10, 50.2,10, 50.2,10.1, 50.1,10.1))
+              + area(polygon('ICRS', 50,10.1, 50.1,10.1, 50.1,10.2, 50,10.2)) + area(polygon('ICRS', 50.1,10.1, 50.2,10.1, 50.2,10.2, 50.1,10.2))) - 1)
+       < 1e-12 AS tiling,
+       abs(area(region('DIFFERENCE ICRS (POLYGON 50 10 50.1 10 50.1 10.1 50 10.1 POLYGON 50.05 10.02 50.15 10.02 50.15 10.05 50.05 10.05)'))
+           / (area(polygon('ICRS', 50,10, 50.1,10, 50.1,10.1, 50,10.1))
+              - area(region('INTERSECTION ICRS (POLYGON 50 10 50.1 10 50.1 10.1 50 10.1 POLYGON 50.05 10.02 50.15 10.02 50.15 10.05 50.05 10.05)'))) - 1)
+       < 1e-12 AS straddling_mask;
+-- a MOC among the pieces still goes over cells, its boundary cells sampled
+-- anywhere in them, not at their centres: within 2e-4 for a box edge along
+-- a row of cell centres too
+SELECT abs(area(skycell_union(b, m)) + area(skycell_intersection(b, m)) - area(b) - area(m))
+         / area(b) < 2e-4 AS moc_adds_up
+FROM (SELECT box(100, 0, 0.1, 0.1) AS b,
+             skycell_moc_region(skycell_moc(box(100.05, 0.05, 0.1, 0.1), 12)) AS m) t;
 
 -- a constant composite on the catalogue index -------------------------
 CREATE TABLE ccat AS
