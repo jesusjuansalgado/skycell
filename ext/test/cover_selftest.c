@@ -1211,11 +1211,12 @@ pairs:
 
 integration:
 	/*
-	 * AREA and CENTROID of composites (sc_region_integrate) against what does
-	 * not share its code: a cap's area 2 pi (1 - cos r) and moment
-	 * c pi sin^2 r, a polygon's exact area, and inclusion-exclusion,
-	 * A + B = (A u B) + (A n B), for both.  Each must hold within the error
-	 * bounds the integration returns.
+	 * AREA and CENTROID of composites (sc_region_measure, as the SQL functions
+	 * compute them) against what does not share its code: a cap's area
+	 * 2 pi (1 - cos r) and moment c pi sin^2 r, a polygon's exact area, and
+	 * inclusion-exclusion, A + B = (A u B) + (A n B), for both.  Each must
+	 * hold within the error bounds returned.  Overlapping cones still go
+	 * through the integration over cells, so this tests it too.
 	 */
 	{
 		int nint = getenv("SC_SELFTEST_NINT") ? atoi(getenv("SC_SELFTEST_NINT")) : 300,
@@ -1244,11 +1245,11 @@ integration:
 			t1 = clock();
 			sc_region_cone(&k[0], cra, cde, ra_, true); sc_region_cone(&k[1], bra, bde, rb_, true);
 			sc_region_combine(&u, SC_REGION_UNION, k, 2);
-			sc_region_integrate(&u, &au, &mu, &eu);
+			sc_region_measure(&u, &au, &mu, &eu);
 			ntimed++;
 			sc_region_cone(&k[0], cra, cde, ra_, true); sc_region_cone(&k[1], bra, bde, rb_, true);
 			sc_region_combine(&in, SC_REGION_INTERSECTION, k, 2);
-			sc_region_integrate(&in, &ai, &mi, &ei);
+			sc_region_measure(&in, &ai, &mi, &ei);
 			ntimed++;
 			t_int += clock() - t1;
 			ncalls += 2;
@@ -1284,7 +1285,7 @@ integration:
 				sc_region_cone(&k[0], cra, cde, ra_, true); sc_region_cone(&k[1], cra, cde, rin, true);
 				sc_region_combine(&d, SC_REGION_DIFFERENCE, k, 2);
 				t1 = clock();
-				sc_region_integrate(&d, &ad, &md, &ed);
+				sc_region_measure(&d, &ad, &md, &ed);
 				ntimed++;
 				t_int += clock() - t1;
 				ncalls++;
@@ -1304,7 +1305,7 @@ integration:
 				sc_region_cone(&k[0], cra, cde, ra_, true); sc_region_cone(&k[1], bra, bde, rb_, true);
 				sc_region_combine(&uu, SC_REGION_UNION, k, 2);
 				sc_region_combine(&nu, SC_REGION_NOT, &uu, 1);
-				sc_region_integrate(&nu, &an, &mn, &en);
+				sc_region_measure(&nu, &an, &mn, &en);
 				ncalls++;
 				if (fabs(an - (4 * M_PI - au)) > en + eu + 1e-12 || sc_angle(mn, sc_scale(mu, -1)) > 1e-6)
 				{
@@ -1329,11 +1330,11 @@ integration:
 						Ap = nk[0].area;
 						sc_region_cone(&nk[1], bra, bde, rb_, true);
 						sc_region_combine(&pu, SC_REGION_UNION, nk, 2);
-						sc_region_integrate(&pu, &ap, &mp, &ep);
+						sc_region_measure(&pu, &ap, &mp, &ep);
 						sc_region_poly(&nk[0], 4, pra, pde, true);
 						sc_region_cone(&nk[1], bra, bde, rb_, true);
 						sc_region_combine(&pi, SC_REGION_INTERSECTION, nk, 2);
-						sc_region_integrate(&pi, &ai2, &mi2, &ei2);
+						sc_region_measure(&pi, &ai2, &mi2, &ei2);
 						ncalls += 2;
 						if (fabs(ap + ai2 - Ap - Ab) > ep + ei2 + 1e-15)
 						{
@@ -1355,6 +1356,205 @@ integration:
 			   done, worst, worst_bound, worst_mom, bad_area, bad_mom, bad_ann, bad_not, bad_poly,
 			   1e3 * (double) t_int / CLOCKS_PER_SEC / (ntimed > 0 ? ntimed : 1));
 		failures += bad_area + bad_mom + bad_ann + bad_not + bad_poly;
+	}
+
+	/*
+	 * sc_region_measure against brute-force integration of the same composite,
+	 * on random composites up to three deep (operands overlapping, nested, or
+	 * a hair apart): the two must agree within their bounds together.  Then
+	 * the shapes the exact rules are for, each against its exact answer:
+	 * rows of detector boxes at gaps of 0.0014 to 10 deg, a field less an
+	 * inner mask, an intersection with an operand inside the other, the
+	 * moment of disjoint cones, and a far piece beside an overlapping pair.
+	 */
+	{
+		int nmeas = getenv("SC_SELFTEST_NMEAS") ? atoi(getenv("SC_SELFTEST_NMEAS")) : 300,
+			bad_rand = 0, bad_exact = 0, nrand = 0, nexact = 0, nint_used = 0, nzero = 0;
+		double worst_rand = 0;
+		clock_t t_meas = 0, t_brute = 0;
+
+		for (int q = 0; q < nmeas; q++)
+		{
+			double cra = 360 * urand(), cde = asin(1.9 * urand() - 0.95) * 180 / M_PI;
+			double size = pow(10, -3 + 3.5 * urand()), am, ai, em, ei;
+			sc_vec3 mm, mi;
+			sc_region z;
+			clock_t t1;
+
+			if (!make_composite(&z, cra, cde, size, 1 + (int) (3 * urand())))
+				continue;
+			t1 = clock();
+			sc_region_measure(&z, &am, &mm, &em);
+			t_meas += clock() - t1;
+			t1 = clock();
+			sc_region_integrate(&z, &ai, &mi, &ei);
+			t_brute += clock() - t1;
+			nrand++;
+			if (em > 0)
+				nint_used++;
+			else
+				nzero++;
+			{
+				/* both bounds, and the 1e-4 of the smallest piece to which
+				 * overlap and containment are decided */
+				double tol = em + ei + 1e-6 * fmax(am, ai) + 1e-15;
+				double d = fabs(am - ai);
+
+				if (d > tol)
+				{
+					bad_rand++;
+					if (bad_rand < 10)
+						printf("MEASURE OFF q=%d size %g: %.12g vs integrated %.12g (bounds %g + %g)\n",
+							   q, size, am, ai, em, ei);
+				}
+				if (d / tol > worst_rand)
+					worst_rand = d / tol;
+				if (am > 1e-12 && sqrt(sc_dot(mm, mm)) > 1e-3 * am &&
+					sc_angle(mm, mi) > 4 * tol / am + 1e-6)
+				{
+					bad_rand++;
+					if (bad_rand < 10)
+						printf("MEASURE MOMENT OFF q=%d: %g rad\n", q, sc_angle(mm, mi));
+				}
+			}
+			sc_region_free(&z);
+		}
+
+		/* rows of detector boxes, 0.0178 deg, at the equator: the sum of boxes */
+		{
+			double gaps[] = {0.0014, 0.2, 2.0, 10.0};
+			int ns[] = {2, 8, 16};
+
+			for (int gi = 0; gi < 4; gi++)
+				for (int ni = 0; ni < 3; ni++)
+				{
+					int n = ns[ni];
+					sc_region *k = malloc(sizeof(sc_region) * n), u;
+					double want = 0, a, e;
+					sc_vec3 m, wm = {0, 0, 0};
+
+					for (int i = 0; i < n; i++)
+					{
+						double x = 100 + i * (0.0178 + gaps[gi]), h = 0.0089;
+						double pra[4] = {x - h, x + h, x + h, x - h}, pde[4] = {-h, -h, h, h};
+
+						if (sc_region_poly(&k[i], 4, pra, pde, true) != NULL)
+							abort();
+						want += k[i].area;
+						wm = sc_add(wm, sc_scale(sc_region_centroid(&k[i]), k[i].area));
+					}
+					sc_region_combine(&u, SC_REGION_UNION, k, n);
+					sc_region_measure(&u, &a, &m, &e);
+					nexact++;
+					if (e != 0 || fabs(a - want) > 1e-12 * want || sc_angle(m, wm) > 1e-9)
+					{
+						bad_exact++;
+						printf("BOX ROW OFF n=%d gap %g: %.15g vs %.15g (err %g)\n", n, gaps[gi], a, want, e);
+					}
+					sc_region_free(&u);
+					free(k);
+				}
+		}
+
+		/* a field less an inner mask; an intersection with an operand inside */
+		{
+			double masks[] = {0.0005, 0.004, 0.02};
+
+			for (int mi_ = 0; mi_ < 3; mi_++)
+				for (int op = 0; op < 2; op++)
+				{
+					double h = 0.025, pra[4] = {150 - h, 150 + h, 150 + h, 150 - h},
+						pde[4] = {2.2 - h, 2.2 - h, 2.2 + h, 2.2 + h}, a, e, want;
+					sc_region k[2], z;
+					sc_vec3 m;
+
+					sc_region_poly(&k[0], 4, pra, pde, true);
+					sc_region_cone(&k[1], 150, 2.2, masks[mi_], true);
+					want = op == 0 ? k[0].area - k[1].area : k[1].area;
+					sc_region_combine(&z, op == 0 ? SC_REGION_DIFFERENCE : SC_REGION_INTERSECTION, k, 2);
+					sc_region_measure(&z, &a, &m, &e);
+					nexact++;
+					if (e != 0 || fabs(a - want) > 1e-12 * want)
+					{
+						bad_exact++;
+						printf("%s OFF mask %g: %.15g vs %.15g (err %g)\n",
+							   op == 0 ? "MASKED FIELD" : "NESTED INTERSECTION", masks[mi_], a, want, e);
+					}
+					sc_region_free(&z);
+				}
+		}
+
+		/* disjoint cones: area and moment in closed form */
+		for (int q = 0; q < 50; q++)
+		{
+			double r1 = pow(10, -3 + 3 * urand()), r2 = pow(10, -3 + 3 * urand()), a, e;
+			sc_vec3 c1 = sc_radec2vec(360 * urand(), asin(2 * urand() - 1) * 180 / M_PI),
+				c2 = point_at(c1, (r1 + r2) * (1.01 + 20 * urand()) * M_PI / 180, 2 * M_PI * urand()), m, want_m;
+			double ra2, de2, want;
+			sc_region k[2], u;
+
+			vec_radec(c2, &ra2, &de2);
+			{
+				double ra1, de1;
+
+				vec_radec(c1, &ra1, &de1);
+				sc_region_cone(&k[0], ra1, de1, r1, true);
+			}
+			sc_region_cone(&k[1], ra2, de2, r2, true);
+			want = k[0].area + k[1].area;
+			want_m = sc_add(sc_scale(k[0].center, M_PI * pow(sin(r1 * M_PI / 180), 2)),
+							sc_scale(k[1].center, M_PI * pow(sin(r2 * M_PI / 180), 2)));
+			sc_region_combine(&u, SC_REGION_UNION, k, 2);
+			sc_region_measure(&u, &a, &m, &e);
+			nexact++;
+			if (e != 0 || fabs(a - want) > 1e-12 * want ||
+				sqrt(sc_dot(sc_add(m, sc_scale(want_m, -1)), sc_add(m, sc_scale(want_m, -1)))) > 1e-12 * want)
+			{
+				bad_exact++;
+				printf("DISJOINT CONES OFF q=%d: %.15g vs %.15g (err %g)\n", q, a, want, e);
+			}
+			sc_region_free(&u);
+		}
+
+		/* a far piece beside an overlapping pair: the pair's integral plus the piece */
+		for (int q = 0; q < 20; q++)
+		{
+			double r = pow(10, -2 + 1.5 * urand()), cra = 360 * urand(), cde = 60 * urand() - 30;
+			double a3, e3, a2, e2, far = 3 + 20 * urand();
+			sc_region k3[3], k2[2], u3, u2;
+			sc_vec3 m3, m2;
+
+			sc_region_cone(&k3[0], cra, cde, r, true);
+			sc_region_cone(&k3[1], cra + 0.8 * r, cde, r, true);
+			sc_region_cone(&k3[2], cra, cde + far, r / 2, true);
+			sc_region_cone(&k2[0], cra, cde, r, true);
+			sc_region_cone(&k2[1], cra + 0.8 * r, cde, r, true);
+			{
+				double want_far = k3[2].area;
+
+				sc_region_combine(&u3, SC_REGION_UNION, k3, 3);
+				sc_region_combine(&u2, SC_REGION_UNION, k2, 2);
+				sc_region_measure(&u3, &a3, &m3, &e3);
+				sc_region_measure(&u2, &a2, &m2, &e2);
+				nexact++;
+				if (e2 <= 0 || fabs(e3 - e2) > 1e-15 || fabs(a3 - (a2 + want_far)) > 1e-12 * a3)
+				{
+					bad_exact++;
+					printf("FAR PIECE OFF q=%d: %.15g vs %.15g + %.15g (err %g, %g)\n", q, a3, a2, want_far, e3, e2);
+				}
+			}
+			sc_region_free(&u3);
+			sc_region_free(&u2);
+		}
+
+		printf("composite measure: %d random composites (%d exact, %d with a part integrated), largest gap "
+			   "to brute-force integration %.2g of the two bounds, %.3f ms against %.3f ms per region; "
+			   "%d exact cases; off: random %d, exact %d\n",
+			   nrand, nzero, nint_used, worst_rand,
+			   1e3 * (double) t_meas / CLOCKS_PER_SEC / (nrand > 0 ? nrand : 1),
+			   1e3 * (double) t_brute / CLOCKS_PER_SEC / (nrand > 0 ? nrand : 1),
+			   nexact, bad_rand, bad_exact);
+		failures += bad_rand + bad_exact;
 	}
 
 	printf("%s (%d false negatives)\n", failures ? "FAILED" : "ALL OK", failures);

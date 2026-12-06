@@ -1647,8 +1647,14 @@ sc_region_distance(const sc_region *r, sc_vec3 p)
  *   ~size^6 relatively, and works in coordinates of the polygon's own size,
  *   so its rounding is ~1e-16 rad absolute.  Used up to 0.01 rad.
  */
+/*
+ * The polygon's area moment, the integral of the unit vector over it: its
+ * direction is the centroid, its length the area times the mean cosine to
+ * that direction.  Large polygons: half the sum of edge length times inward
+ * normal (Stokes).  Small ones: (i0, ix, iy) in the frame (g, e1, e2).
+ */
 static sc_vec3
-poly_centroid(const sc_region *r)
+poly_moment(const sc_region *r)
 {
 	static const double qw[7] = {0.225, 0.132394152788506, 0.132394152788506, 0.132394152788506,
 								 0.125939180544827, 0.125939180544827, 0.125939180544827};
@@ -1682,11 +1688,11 @@ poly_centroid(const sc_region *r)
 		{
 			double		len = sc_angle(r->v[i], r->v[(i + 1) % nv]);
 
-			sum.x += len * r->n[i].x;
-			sum.y += len * r->n[i].y;
-			sum.z += len * r->n[i].z;
+			sum.x += 0.5 * len * r->n[i].x;
+			sum.y += 0.5 * len * r->n[i].y;
+			sum.z += 0.5 * len * r->n[i].z;
 		}
-		return vnormalize(sum);
+		return sum;
 	}
 
 	plane_frame(g, f);
@@ -1708,7 +1714,15 @@ poly_centroid(const sc_region *r)
 			iy += d * y;
 		}
 	}
-	return gnomonic_inv(f, (pt2) {ix / i0, iy / i0});
+	return (sc_vec3) {i0 * f[0].x + ix * f[1].x + iy * f[2].x,
+					  i0 * f[0].y + ix * f[1].y + iy * f[2].y,
+					  i0 * f[0].z + ix * f[1].z + iy * f[2].z};
+}
+
+static sc_vec3
+poly_centroid(const sc_region *r)
+{
+	return vnormalize(poly_moment(r));
 }
 
 sc_vec3
@@ -2457,6 +2471,212 @@ sc_region_integrate(const sc_region *r, double *area, sc_vec3 *moment, double *e
 		return;
 	}
 	integrate_cells(r, area, moment, err);
+}
+
+/*
+ * Area and moment exactly wherever the set operations decide them, and over
+ * cells only for the pieces that really overlap:
+ *
+ * - a cone, polygon or MOC: its own area; its moment in closed form (a cone),
+ *   from its edges (a polygon) or from its cells (a MOC);
+ * - NOT: the sphere's (area 4 pi, moment 0) less its operand's;
+ * - UNION: the pieces fall into groups that meet one another; a group of one
+ *   piece is that piece, a piece inside another of its group is dropped, and
+ *   only a group still of several pieces is integrated, over its own
+ *   bounding cap;
+ * - INTERSECTION: nothing if two operands miss each other, the operand inside
+ *   all the others if there is one;
+ * - DIFFERENCE: the first operand if the second misses it, nothing if the
+ *   second holds it, their difference if the first holds the second.
+ *
+ * Integrating a whole composite over one cap sets its cells by the cap's
+ * size, which pieces far apart make coarse next to each piece.  *err is the
+ * integrated pieces' bound, 0 when nothing was integrated.  Whether pieces
+ * meet or hold one another is decided as INTERSECTS and CONTAINS decide it
+ * (to 1e-4 of the smallest piece where the operands do not decide it), so an
+ * overlap below that is not subtracted.
+ */
+static void region_measure(const sc_region *z, double *area, sc_vec3 *moment, double *err);
+
+static void
+prim_measure(const sc_region *r, double *area, sc_vec3 *moment)
+{
+	*area = r->area;
+	if (r->kind == SC_REGION_CONE)
+	{
+		/* a cap's: pi sin^2(radius) along its axis */
+		double		w = (r->radius < 0) ? 0 : M_PI * sin(r->radius) * sin(r->radius);
+
+		*moment = (sc_vec3) {w * r->center.x, w * r->center.y, w * r->center.z};
+	}
+	else if (SC_REGION_IS_MOC(r))
+	{
+		moc_cap_acc acc = {{0, 0, 0}, {0, 0, 1}, 0, 0};
+		double		w = M_PI / 3.0; /* an order-0 cell, in steradians */
+
+		for (int i = 0; i < r->nmoc; i++)
+			moc_range_cells(r->mlo[i], r->mhi[i], moc_cap_moment, &acc);
+		*moment = (sc_vec3) {w * acc.sum.x, w * acc.sum.y, w * acc.sum.z};
+	}
+	else
+		*moment = poly_moment(r);
+}
+
+/* add (sign = +1) or take away (-1) what region_measure gives for z */
+static void
+measure_add(const sc_region *z, int sign, double *area, sc_vec3 *moment, double *err)
+{
+	double		a,
+				e;
+	sc_vec3		m;
+
+	region_measure(z, &a, &m, &e);
+	*area += sign * a;
+	moment->x += sign * m.x;
+	moment->y += sign * m.y;
+	moment->z += sign * m.z;
+	*err += e;
+}
+
+static int
+uf_root(int *parent, int i)
+{
+	while (parent[i] != i)
+		i = parent[i] = parent[parent[i]];
+	return i;
+}
+
+static void
+union_measure(const sc_region *z, double *area, sc_vec3 *moment, double *err)
+{
+	int			n = z->nkids;
+	int		   *parent = SC_MALLOC(sizeof(int) * n),
+			   *gone = SC_MALLOC(sizeof(int) * n);
+	sc_region  *sub = SC_MALLOC(sizeof(sc_region) * n);
+
+	for (int i = 0; i < n; i++)
+	{
+		parent[i] = i;
+		gone[i] = 0;
+	}
+	for (int i = 0; i < n; i++)
+		for (int j = i + 1; j < n; j++)
+			if (uf_root(parent, i) != uf_root(parent, j) &&
+				region_meets(&z->kids[i], &z->kids[j]))
+				parent[uf_root(parent, i)] = uf_root(parent, j);
+
+	/* a piece inside another piece adds nothing (of two equal, keep the first) */
+	for (int i = 0; i < n; i++)
+		for (int j = 0; j < n && !gone[i]; j++)
+			if (j != i && !gone[j] && uf_root(parent, i) == uf_root(parent, j) &&
+				region_within(&z->kids[i], &z->kids[j]))
+				gone[i] = 1;
+
+	for (int g = 0; g < n; g++)
+	{
+		int			ns = 0;
+		double		est = 0;
+
+		if (uf_root(parent, g) != g)
+			continue;
+		for (int i = 0; i < n; i++)
+			if (!gone[i] && uf_root(parent, i) == g)
+			{
+				sub[ns++] = z->kids[i];
+				est += z->kids[i].area;
+			}
+		if (ns == 1)
+			measure_add(&sub[0], 1, area, moment, err);
+		else
+		{
+			sc_region	u = {0};
+			double		a,
+						e;
+			sc_vec3		m;
+
+			u.kind = SC_REGION_UNION;
+			u.nkids = ns;
+			u.kids = sub;
+			u.area = est;		/* an upper bound, as the cost model's */
+			sc_region_integrate(&u, &a, &m, &e);
+			*area += a;
+			moment->x += m.x;
+			moment->y += m.y;
+			moment->z += m.z;
+			*err += e;
+		}
+	}
+	SC_FREE(sub);
+	SC_FREE(gone);
+	SC_FREE(parent);
+}
+
+static void
+region_measure(const sc_region *z, double *area, sc_vec3 *moment, double *err)
+{
+	*area = 0;
+	*moment = (sc_vec3) {0, 0, 0};
+	*err = 0;
+	if (!SC_REGION_IS_COMPOSITE(z))
+	{
+		prim_measure(z, area, moment);
+		return;
+	}
+	switch (z->kind)
+	{
+		case SC_REGION_NOT:
+			*area = 4 * M_PI;
+			measure_add(&z->kids[0], -1, area, moment, err);
+			return;
+		case SC_REGION_UNION:
+			union_measure(z, area, moment, err);
+			return;
+		case SC_REGION_INTERSECTION:
+			for (int i = 0; i < z->nkids; i++)
+				for (int j = i + 1; j < z->nkids; j++)
+					if (!region_meets(&z->kids[i], &z->kids[j]))
+						return;
+			for (int i = 0; i < z->nkids; i++)
+			{
+				int			inside = 1;
+
+				for (int j = 0; j < z->nkids && inside; j++)
+					if (j != i && !region_within(&z->kids[i], &z->kids[j]))
+						inside = 0;
+				if (inside)
+				{
+					measure_add(&z->kids[i], 1, area, moment, err);
+					return;
+				}
+			}
+			break;
+		case SC_REGION_DIFFERENCE:
+			if (!region_meets(&z->kids[0], &z->kids[1]))
+			{
+				measure_add(&z->kids[0], 1, area, moment, err);
+				return;
+			}
+			if (region_within(&z->kids[0], &z->kids[1]))
+				return;
+			if (region_within(&z->kids[1], &z->kids[0]))
+			{
+				measure_add(&z->kids[0], 1, area, moment, err);
+				measure_add(&z->kids[1], -1, area, moment, err);
+				return;
+			}
+			break;
+		default:
+			break;
+	}
+	sc_region_integrate(z, area, moment, err);
+}
+
+void
+sc_region_measure(const sc_region *r, double *area, sc_vec3 *moment, double *err)
+{
+	region_measure(r, area, moment, err);
+	if (*area < 0)
+		*area = 0;				/* a difference of exact areas, rounded below 0 */
 }
 
 /* ------------------------------------------------------------------ */

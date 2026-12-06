@@ -536,14 +536,28 @@ regions could find. A comparison takes 0.25 ms on average against random
 composites up to three deep, and up to about 10 ms where long boundaries
 nearly coincide.
 
-`AREA` and `CENTROID` of a composite integrate over cells. Cells inside it count
-whole (HEALPix cells have equal areas), cells outside it not at all, and cells
-on its boundary are refined to 3·10⁻³ of its size and then counted by their
-centre. A composite larger than a hemisphere is integrated through the rest of
-the sky. Against exact values (circles, annuli, inclusion–exclusion with
-polygons), the area is within 2·10⁻⁴ of the true one and the centroid within
-2·10⁻⁴ of the region's size, at about 3 ms per region. A `NOT` of a cone or
-polygon is exact.
+`AREA` and `CENTROID` of a composite are exact wherever its set operations
+decide them:
+- the pieces of a `UNION` that do not meet add up, and a piece inside another
+  adds nothing;
+- a `DIFFERENCE` whose second region lies inside the first is a subtraction,
+  and one whose second region misses the first is the first;
+- an `INTERSECTION` with an operand inside all the others is that operand, and
+  one with two operands that miss each other is empty;
+- a `NOT` is the sky less its operand.
+
+A row of 16 detectors, or a field less a mask, is measured exactly in
+microseconds. Only pieces that really overlap are integrated over cells, each
+group over its own bounding cap, so pieces far apart no longer coarsen one
+another's cells. Cells inside count whole (HEALPix cells have equal areas),
+cells outside not at all, and cells on the boundary are refined to 3·10⁻³ of
+the group's size and then counted by their centre. A group larger than a
+hemisphere is integrated through the rest of the sky. Against exact values
+(circles, annuli, inclusion–exclusion with polygons), an integrated area is
+within 2·10⁻⁴ of the true one and its centroid within 2·10⁻⁴ of the region's
+size, at about 3 ms per region. Whether pieces meet or hold one another is
+decided as `INTERSECTS` and `CONTAINS` decide it, so an overlap thinner than
+10⁻⁴ of the smallest piece is not subtracted.
 
 STC-S `BOX ICRS ra dec width height` is read as the four-corner polygon
 `box()` makes, alone or inside a composite, and prints as that `POLYGON`.
@@ -617,9 +631,9 @@ for ADQL compatibility and must be `'ICRS'`; convert other frames first with
 | `contains(p skypos, r skyregion)`<br>`contains(a skyregion, b skyregion)` | `integer` (1/0) | ADQL `CONTAINS`. Compared with 1 (`contains(…) = 1`, or `1 = …`) in a `WHERE` or `JOIN ON` it is planned as the `<@` operator below, so it is indexed |
 | `intersects(p skypos, r skyregion)`<br>`intersects(r skyregion, p skypos)`<br>`intersects(a skyregion, b skyregion)` | `integer` (1/0) | ADQL `INTERSECTS`, the point on either side. Compared with 1 it is planned as `<@` or `@>` (point-region) or `&&` (region-region) below, so it is indexed |
 | `distance(a skypos, b skypos)`<br>`distance(ra1, dec1, ra2, dec2)` | `float8` | degrees. ADQL `DISTANCE`, both forms. `distance(…) < r` (or `<=`) in a `WHERE` or `JOIN ON` is planned as the cone, like `<@` below |
-| `area(r skyregion)` | `float8` | square degrees. ADQL `AREA`. A composite region's is integrated over cells, to about 10⁻³ of its area (exact for a `NOT` of a cone or polygon) |
+| `area(r skyregion)` | `float8` | square degrees. ADQL `AREA`. A composite region's is exact where its pieces are disjoint or nested, and integrated over cells, to about 10⁻³ of its area, where they overlap |
 | `coord1(p)` / `coord2(p)` | `float8` | right ascension / declination, degrees |
-| `centroid(r skyregion)` | `skypos` | ADQL `CENTROID`: a cone's centre, a polygon's centre of mass, which may lie outside a non-convex one, as a U's does. A composite region's is integrated over cells, to about 10⁻³ of its size; an empty one has none, and says so |
+| `centroid(r skyregion)` | `skypos` | ADQL `CENTROID`: a cone's centre, a polygon's centre of mass, which may lie outside a non-convex one, as a U's does. A composite region's is exact where its pieces are disjoint or nested, and integrated over cells, to about 10⁻³ of its size, where they overlap; an empty one has none, and says so |
 | `region(stcs text)` | `skyregion` | ADQL `REGION`: any region written in STC-S, e.g. `region('DIFFERENCE ICRS (CIRCLE 10 20 2 CIRCLE 10 20 1)')`. The same as casting the text to `skyregion` |
 | `skycell_union(VARIADIC skyregion[])`<br>`skycell_intersection(VARIADIC skyregion[])` | `skyregion` | two regions or more; STC-S `UNION` / `INTERSECTION` |
 | `skycell_difference(a, b)` | `skyregion` | `a` less `b`; STC-S `DIFFERENCE` |
@@ -1213,8 +1227,9 @@ in [`docs/testing.md`](docs/testing.md); the tutorials' own SQL is checked by
   and it must fit in a hemisphere: some point within 90° of every vertex. A
   larger region is written as a composite, the `NOT` of the rest of the sky or
   a `UNION` of pieces. A `BOX` may not reach a pole. A composite region (`UNION`, `INTERSECTION`,
-  `DIFFERENCE`, `NOT`) has its `AREA` and `CENTROID` integrated to about
-  10⁻³, not computed exactly. Comparing it with another region is decided to
+  `DIFFERENCE`, `NOT`) whose pieces overlap has its `AREA` and `CENTROID`
+  integrated to about 10⁻³, not computed exactly; disjoint and nested pieces
+  are exact. Comparing it with another region is decided to
   10⁻⁴ of its smallest piece where its operands do not decide it, and an empty
   composite is contained in nothing. Its
   covering is as tight as its pieces' cell classes allow, so a deep

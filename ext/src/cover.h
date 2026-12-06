@@ -256,11 +256,14 @@ sc_vec3		sc_region_centroid(const sc_region *r);
 
 /*
  * Area (steradians) and moment (the integral of the unit vector over the
- * region; its direction is the centroid) of any region, by integrating over
- * HEALPix cells; *err bounds the area's error.  For composites, whose AREA
- * and CENTROID have no closed form here.
+ * region; its direction is the centroid) of any region; *err bounds the
+ * area's error.  sc_region_integrate() integrates over HEALPix cells.
+ * sc_region_measure(), what AREA and CENTROID use, is exact wherever the set
+ * operations decide it (disjoint pieces, a piece inside another, a NOT) and
+ * integrates only the pieces that really overlap.
  */
 void		sc_region_integrate(const sc_region *r, double *area, sc_vec3 *moment, double *err);
+void		sc_region_measure(const sc_region *r, double *area, sc_vec3 *moment, double *err);
 
 /*
  * A cheap, valid (not necessarily minimal) enclosing spherical cap: exact for

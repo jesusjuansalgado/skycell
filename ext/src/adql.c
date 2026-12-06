@@ -1739,7 +1739,8 @@ skycell_area(PG_FUNCTION_ARGS)
 	/*
 	 * The area kept for a composite is the cost model's estimate; it is the
 	 * area only for a NOT (of a NOT ...) of a cone or a polygon.  Any other
-	 * composite is integrated over cells (sc_region_integrate()).
+	 * composite is measured (sc_region_measure()): exactly where its pieces
+	 * are disjoint or nested, over cells where they overlap.
 	 */
 	{
 		const sc_region *x = &r;
@@ -1751,7 +1752,7 @@ skycell_area(PG_FUNCTION_ARGS)
 			sc_vec3		m;
 			double		err;
 
-			sc_region_integrate(&r, &a, &m, &err);
+			sc_region_measure(&r, &a, &m, &err);
 			sc_region_free(&r);
 			PG_RETURN_FLOAT8(a * RAD2DEG * RAD2DEG);
 		}
@@ -1812,7 +1813,7 @@ skycell_centroid(PG_FUNCTION_ARGS)
 						err,
 						norm;
 
-			sc_region_integrate(&r, &area, &c, &err);
+			sc_region_measure(&r, &area, &c, &err);
 			norm = sqrt(sc_dot(c, c));
 			if (area <= 0)
 				ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
