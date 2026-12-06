@@ -265,7 +265,14 @@ segments_meet(pt2 a, pt2 b, pt2 c, pt2 d)
 static double
 tri_area(sc_vec3 a, sc_vec3 b, sc_vec3 c)
 {
-	double		num = fabs(sc_dot(a, sc_cross(b, c)));
+	/*
+	 * a . (b x c) from the differences b - a and c - a: the same value, but
+	 * the plain triple product of three nearby unit vectors cancels down to
+	 * the area from terms the size of the edges, ~1e-16 / area relative
+	 */
+	sc_vec3		ab = {b.x - a.x, b.y - a.y, b.z - a.z},
+				ac = {c.x - a.x, c.y - a.y, c.z - a.z};
+	double		num = fabs(sc_dot(a, sc_cross(ab, ac)));
 	double		den = 1.0 + sc_dot(a, b) + sc_dot(b, c) + sc_dot(c, a);
 
 	return 2.0 * atan2(num, den);
@@ -2353,16 +2360,41 @@ sc_region_overlaps(const sc_region *a, const sc_region *b)
 
 /*
  * Straddling cells are refined to SC_INT_EDGE of the region's size and then
- * counted by their centre; cells inside are summed whole once they are
+ * counted by sample points; cells inside are summed whole once they are
  * SC_INT_INSIDE of it (finer, a cell's centre stands for its own centroid
  * well enough for the moment).  HEALPix cells have equal areas, so the area
- * of those inside is exact; the error is bounded by the straddling cells
- * counted by their centre, whose area is returned as *err.
+ * of those inside is exact; the error is bounded by the straddling cells,
+ * whose area is returned as *err.
+ *
+ * A straddling cell is not counted by its centre: HEALPix centres lie in rows
+ * of constant latitude and, near the equator, in columns of constant
+ * longitude too, so a polygon edge along a line of constant RA or Dec (any
+ * BOX) has every cell along it err the same way, by up to half a row, and
+ * the errors add up instead of cancelling (0.09% for two overlapping 0.1 deg
+ * boxes, against 1e-5 for the same boxes turned by a few degrees).  Each of
+ * its four children is sampled instead at a descendant SC_INT_JITTER orders
+ * down, picked by a hash of the cell: as likely anywhere in the child as the
+ * child's area says, so the errors are unbiased and do cancel.
  */
 #define SC_INT_EDGE 3e-3
 #define SC_INT_INSIDE 0.05
 #define SC_INT_MAX_ORDER 24
 #define SC_INT_BUDGET 8000000
+#define SC_INT_JITTER 5
+
+/* the centre of a pseudo-random descendant of (order, pix), m orders down */
+static sc_vec3
+jitter_point(int order, int64_t pix, int m)
+{
+	uint64_t	h = (uint64_t) pix * 0x9E3779B97F4A7C15ULL + (uint64_t) order;
+
+	h ^= h >> 33;
+	h *= 0xff51afd7ed558ccdULL;
+	h ^= h >> 33;
+	h *= 0xc4ceb9fe1a85ec53ULL;
+	h ^= h >> 33;
+	return sc_pix2vec(order + m, (pix << (2 * m)) + (int64_t) (h & (((uint64_t) 1 << (2 * m)) - 1)));
+}
 
 static void
 integrate_cells(const sc_region *z, double *area, sc_vec3 *moment, double *err)
@@ -2414,9 +2446,25 @@ integrate_cells(const sc_region *z, double *area, sc_vec3 *moment, double *err)
 
 			if (cls != SC_IN)
 			{
+				/* four children, each by a point anywhere in it (see above) */
+				int			mj = Min(SC_INT_JITTER, SC_MAX_ORDER - c.order - 1);
+
 				e += ca;
-				if (!sc_region_contains(z, v))
-					continue;
+				for (int k = 0; k < 4; k++)
+				{
+					int64_t		kid = 4 * c.pix + k;
+					sc_vec3		w = mj > 0 ? jitter_point(c.order + 1, kid, mj)
+						: sc_pix2vec(c.order + 1, kid);
+
+					if (sc_region_contains(z, w))
+					{
+						a += ca / 4;
+						m.x += ca / 4 * w.x;
+						m.y += ca / 4 * w.y;
+						m.z += ca / 4 * w.z;
+					}
+				}
+				continue;
 			}
 			a += ca;
 			m.x += ca * v.x;
@@ -2473,28 +2521,677 @@ sc_region_integrate(const sc_region *r, double *area, sc_vec3 *moment, double *e
 	integrate_cells(r, area, moment, err);
 }
 
+/* ------------------------------------------------------------------ */
+/* area and moment of a composite, exactly, from its boundary         */
+/* ------------------------------------------------------------------ */
+
 /*
- * Area and moment exactly wherever the set operations decide them, and over
- * cells only for the pieces that really overlap:
+ * A composite of cones and polygons is bounded by arcs of its pieces'
+ * boundaries: arcs of small circles (a cone's edge) and of great circles (a
+ * polygon's).  So its area and moment follow exactly from those arcs, by
+ * Stokes' theorem on the sphere:
+ *
+ *   area   = sum over the boundary arcs a->b of the signed area of the
+ *            triangle (P, a, b), plus, for a small-circle arc, the segment
+ *            between the arc and the great circle through a and b;
+ *   moment = 1/2 the integral of (x - P) x dx around the boundary,
+ *
+ * with the region on the left of each arc and P any point whose antipode is
+ * outside the region (the centre of its bounding cap, when that is smaller
+ * than a hemisphere).  Measuring from P keeps every term the size of the
+ * region rather than of the sphere.
+ *
+ * Which arcs bound the composite is found without building its outline: every
+ * piece's boundary is cut wherever another piece's boundary crosses it or a
+ * vertex of another piece lies on it, and between two cuts the arc is
+ * boundary all along or nowhere.  Its midpoint decides, by the operators
+ * themselves: the composite is evaluated with this piece inside (the arc's
+ * left) and outside (its right), every other piece as the exact point test
+ * finds it at the midpoint.  If the two differ, the arc is boundary, kept
+ * forwards or backwards.  No point is offset to either side, so arcs as close
+ * as the arithmetic resolves are told apart, and no operator is special: any
+ * nesting of UNION, INTERSECTION, DIFFERENCE and NOT works the same.
+ *
+ * Boundaries that run together are where this needs care, and they are the
+ * common case: tiles sharing an edge, a mask flush with a field's edge, the
+ * same circle twice.  Two curves within SC_BND_EPS (20 uas) of each other
+ * all along are taken as one circle, with their insides on the same side or
+ * on opposite sides; along it each such piece is inside on its own side, and
+ * the arc is given once, by the first of them.  Two crossings so close that
+ * the curves part by less than SC_BND_TOUCH between them are a touch, not a
+ * crossing (tangent circles, a circle inscribed in a box): which side the
+ * sliver between them lies on is beyond the point tests, and it has no area
+ * worth the name.  So the area is exact to rounding, except that edges
+ * within 20 uas of one another are measured as on one line: below 1e-7 of
+ * the pieces' area in the tests.
+ *
+ * Regions larger than a hemisphere, smaller than SC_BND_MIN_R across, or
+ * with a MOC (whose edges are cell edges) are integrated over cells instead.
+ */
+#define SC_BND_EPS 1e-10
+#define SC_BND_TOUCH 1e-14
+#define SC_BND_MIN_R 1e-7
+
+typedef struct
+{
+	sc_vec3		c,				/* pole: a cone's centre, an edge's inward normal */
+				e1,
+				e2;				/* x(t) = k c + s (cos t e1 + sin t e2) */
+	double		k,
+				s,				/* cos and sin of the circle's angular radius */
+				omk,			/* 1 - k, computed without cancellation */
+				rho,			/* the radius itself */
+				len;			/* the arc runs over t in [0, len] */
+	int			great;			/* a polygon edge (k = 0) */
+	sc_vec3		ve;				/* an edge's end (e1 is its start) */
+	int			leaf;			/* the piece it bounds */
+	sc_vec3		bc;				/* a cap holding the arc */
+	double		br;
+} bnd_curve;
+
+typedef struct
+{
+	const sc_region **leaf;
+	int			n,
+				cap;
+} bnd_leaves;
+
+/* the primitives of a composite; 0 if one is a MOC */
+static int
+bnd_collect(const sc_region *z, bnd_leaves *L)
+{
+	if (SC_REGION_IS_COMPOSITE(z))
+	{
+		for (int i = 0; i < z->nkids; i++)
+			if (!bnd_collect(&z->kids[i], L))
+				return 0;
+		return 1;
+	}
+	if (SC_REGION_IS_MOC(z))
+		return 0;
+	if (L->n == L->cap)
+	{
+		L->cap = L->cap ? 2 * L->cap : 16;
+		L->leaf = L->leaf ? SC_REALLOC(L->leaf, sizeof(*L->leaf) * L->cap)
+			: SC_MALLOC(sizeof(*L->leaf) * L->cap);
+	}
+	L->leaf[L->n++] = z;
+	return 1;
+}
+
+static inline sc_vec3
+bnd_point(const bnd_curve *q, double t)
+{
+	double		ct = cos(t),
+				st = sin(t);
+
+	return vnormalize((sc_vec3) {
+		q->k * q->c.x + q->s * (ct * q->e1.x + st * q->e2.x),
+			q->k * q->c.y + q->s * (ct * q->e1.y + st * q->e2.y),
+			q->k * q->c.z + q->s * (ct * q->e1.z + st * q->e2.z)});
+}
+
+/* where along q the point x (on q's circle) lies, or -1 if off the arc */
+static double
+bnd_param(const bnd_curve *q, sc_vec3 x)
+{
+	double		t = atan2(sc_dot(x, q->e2), sc_dot(x, q->e1));
+
+	if (!q->great)
+		return t < 0 ? t + 2 * M_PI : t;
+	if (t < -2 * SC_BND_EPS || t > q->len + 2 * SC_BND_EPS)
+		return -1;
+	return fmin(fmax(t, 0), q->len);
+}
+
+/*
+ * The points where two circles cross: 0 or 2.  From the triangle (p's pole,
+ * q's pole, crossing), whose sides are the two radii and the poles' distance:
+ * its angle at p's pole by the half-angle formula, which stays exact for
+ * small circles where solving the two planes' equations cancels.
+ */
+static int
+bnd_cross(const bnd_curve *p, const bnd_curve *q, sc_vec3 x[2])
+{
+	double		d = sc_angle(p->c, q->c),
+				sa,
+				sb,
+				sc,
+				ss,
+				phi,
+				cp,
+				sp;
+	sc_vec3		dv,
+				u,
+				w;
+
+	if (d < 1e-12 || d > M_PI - 1e-12)
+		return 0;				/* one circle's plane, or parallel ones */
+	sa = sin((q->rho + d - p->rho) / 2);	/* sin(s - p's radius) */
+	sb = sin((p->rho + q->rho - d) / 2);	/* sin(s - d) */
+	sc = sin((p->rho + d - q->rho) / 2);	/* sin(s - q's radius) */
+	ss = sin((p->rho + q->rho + d) / 2);	/* sin(s) */
+	if (!(sa >= 0 && sb >= 0 && sc > 0 && ss > 0))
+		return 0;				/* too far apart, or one inside the other */
+	phi = 2 * atan2(sqrt(sa * sb), sqrt(ss * sc));
+	cp = cos(phi);
+	sp = sin(phi);
+	dv = (sc_vec3) {q->c.x - p->c.x, q->c.y - p->c.y, q->c.z - p->c.z};
+	u = vnormalize((sc_vec3) {dv.x - sc_dot(dv, p->c) * p->c.x,
+		dv.y - sc_dot(dv, p->c) * p->c.y,
+	dv.z - sc_dot(dv, p->c) * p->c.z});
+	w = sc_cross(p->c, u);
+	for (int s = 0; s < 2; s++)
+	{
+		double		g = s ? -sp : sp;
+
+		x[s] = vnormalize((sc_vec3) {p->k * p->c.x + p->s * (cp * u.x + g * w.x),
+			p->k * p->c.y + p->s * (cp * u.y + g * w.y),
+		p->k * p->c.z + p->s * (cp * u.z + g * w.z)});
+	}
+	return 2;
+}
+
+/*
+ * How far apart two circles get between two crossings close together: from
+ * the midpoint of p's arc between them to q's circle.  Below SC_BND_TOUCH
+ * the circles touch rather than cross: whether that arc is inside q is
+ * beyond the point tests, and the sliver between them is nothing.
+ */
+static double
+bnd_gap(const bnd_curve *p, const bnd_curve *q, const sc_vec3 x[2])
+{
+	sc_vec3		h = {x[0].x + x[1].x, x[0].y + x[1].y, x[0].z + x[1].z},
+				w;
+
+	w = vnormalize((sc_vec3) {h.x - sc_dot(h, p->c) * p->c.x, h.y - sc_dot(h, p->c) * p->c.y,
+	h.z - sc_dot(h, p->c) * p->c.z});
+	h = vnormalize((sc_vec3) {p->k * p->c.x + p->s * w.x, p->k * p->c.y + p->s * w.y,
+	p->k * p->c.z + p->s * w.z});
+	return fabs(sc_angle(h, q->c) - q->rho);
+}
+
+/*
+ * Whether piece r holds p, without the slack sc_region_contains() allows for
+ * points on an edge: a point the arc tests is never on another piece's
+ * boundary (each arc is cut where others cross it, and boundaries on the
+ * very same circle are dealt with apart), but it may lie within 1e-12 of one
+ * where two edges run nearly together.  A non-convex polygon by the crossing
+ * number of its ring in its gnomonic plane, which needs no diagonals.
+ */
+static int
+bnd_leaf_in(const sc_region *r, sc_vec3 p)
+{
+	const sc_vec3 *f = r->frame;
+	double		px,
+				py,
+				w;
+	int			in = 0;
+
+	if (r->kind == SC_REGION_CONE)
+		return r->radius >= 0 &&
+			(r->radius >= M_PI || sc_chord2(p, r->center) < 4.0 * pow(sin(r->radius / 2.0), 2));
+	if (r->nparts == 0)
+	{
+		for (int i = 0; i < r->nv; i++)
+			if (sc_dot(r->n[i], p) < 0)
+				return 0;
+		return 1;
+	}
+	w = sc_dot(p, f[0]);
+	if (w <= 0)
+		return 0;
+	px = sc_dot(p, f[1]) / w;
+	py = sc_dot(p, f[2]) / w;
+	for (int i = 0, j = r->nv - 1; i < r->nv; j = i++)
+	{
+		double		wi = sc_dot(r->v[i], f[0]),
+					wj = sc_dot(r->v[j], f[0]),
+					xi = sc_dot(r->v[i], f[1]) / wi,
+					yi = sc_dot(r->v[i], f[2]) / wi,
+					xj = sc_dot(r->v[j], f[1]) / wj,
+					yj = sc_dot(r->v[j], f[2]) / wj;
+
+		if ((yi > py) != (yj > py) && px < xi + (py - yi) * (xj - xi) / (yj - yi))
+			in = !in;
+	}
+	return in;
+}
+
+/* a composite's value from its pieces' (in[], in the order bnd_collect() lists them) */
+static int
+bnd_eval(const sc_region *z, const signed char *in, int *k)
+{
+	int			v,
+				w;
+
+	if (!SC_REGION_IS_COMPOSITE(z))
+		return in[(*k)++];
+	switch (z->kind)
+	{
+		case SC_REGION_UNION:
+			v = 0;
+			for (int i = 0; i < z->nkids; i++)
+				v |= bnd_eval(&z->kids[i], in, k);
+			return v;
+		case SC_REGION_INTERSECTION:
+			v = 1;
+			for (int i = 0; i < z->nkids; i++)
+				v &= bnd_eval(&z->kids[i], in, k);
+			return v;
+		case SC_REGION_DIFFERENCE:
+			v = bnd_eval(&z->kids[0], in, k);
+			w = bnd_eval(&z->kids[1], in, k);
+			return v && !w;
+		default:
+			return !bnd_eval(&z->kids[0], in, k);
+	}
+}
+
+/*
+ * Whether curves p and q are one circle: +1 with their insides on the same
+ * side, -1 on opposite sides (two polygons' edges along one great circle),
+ * 0 if not.  One circle when they lie within SC_BND_EPS of each other: an
+ * edge's ends on the other's great circle and the other's ends on its own,
+ * or two small circles whose centres and radii differ by less together.  Not
+ * by their normals, which an edge of length l carries only to ~1e-16 / l.
+ */
+static int
+bnd_same_circle(const bnd_curve *p, const bnd_curve *q)
+{
+	if (p->great != q->great)
+		return 0;
+	if (p->great)
+	{
+		if (fabs(sc_dot(q->e1, p->c)) >= SC_BND_EPS || fabs(sc_dot(q->ve, p->c)) >= SC_BND_EPS ||
+			fabs(sc_dot(p->e1, q->c)) >= SC_BND_EPS || fabs(sc_dot(p->ve, q->c)) >= SC_BND_EPS)
+			return 0;
+		return sc_dot(p->c, q->c) > 0 ? 1 : -1;
+	}
+	return (sc_angle(p->c, q->c) + fabs(p->rho - q->rho) < SC_BND_EPS) ? 1 : 0;
+}
+
+/* the signed area of the spherical triangle (p, a, b), from differences */
+static inline double
+bnd_tri(sc_vec3 p, sc_vec3 a, sc_vec3 b)
+{
+	sc_vec3		pa = {a.x - p.x, a.y - p.y, a.z - p.z},
+				pb = {b.x - p.x, b.y - p.y, b.z - p.z};
+
+	return 2 * atan2(sc_dot(p, sc_cross(pa, pb)),
+					 1 + sc_dot(p, a) + sc_dot(p, b) + sc_dot(a, b));
+}
+
+/* t - sin t, without cancellation for small t */
+static inline double
+bnd_tms(double t)
+{
+	double		t2 = t * t;
+
+	if (t > 1e-2)
+		return t - sin(t);
+	return t * t2 / 6 * (1 - t2 / 20 * (1 - t2 / 42));
+}
+
+static int
+dbl_cmp(const void *a, const void *b)
+{
+	double		x = *(const double *) a,
+				y = *(const double *) b;
+
+	return x < y ? -1 : x > y;
+}
+
+/* add t to a growable list */
+static void
+bnd_push(double **t, int *n, int *cap, double v)
+{
+	if (*n == *cap)
+	{
+		*cap *= 2;
+		*t = SC_REALLOC(*t, sizeof(double) * *cap);
+	}
+	(*t)[(*n)++] = v;
+}
+
+/*
+ * Area and moment of composite z from its boundary, as above; 0 when z is not
+ * one this measures (then nothing is written).
+ */
+static int
+boundary_measure(const sc_region *z, double *area, sc_vec3 *moment)
+{
+	bnd_leaves	L = {0};
+	bnd_curve  *cv = NULL;
+	double	   *ts = NULL;
+	signed char *lin = NULL,
+			   *twin = NULL;
+	char	   *near = NULL,
+			   *lmeet = NULL;
+	sc_vec3    *lc = NULL;
+	double	   *lr = NULL,
+			   *lcos = NULL;
+	int		   *lfirst = NULL;
+	int			ncv = 0,
+				tcap = 16,
+				ok = 0;
+	sc_vec3		P;
+	double		R,
+				a = 0;
+	sc_vec3		m = {0, 0, 0};
+
+	sc_region_bounding_cap(z, &P, &R);
+	if (!(R >= SC_BND_MIN_R && R < M_PI / 2 - 1e-3) || !bnd_collect(z, &L))
+		goto done;
+
+	/* every piece's boundary, as arcs of circles; a cap round each piece */
+	for (int i = 0; i < L.n; i++)
+	{
+		const sc_region *r = L.leaf[i];
+
+		if (r->kind == SC_REGION_CONE)
+			ncv++;
+		else
+			ncv += r->nv;
+	}
+	cv = SC_MALLOC(sizeof(bnd_curve) * (ncv + 1));
+	lc = SC_MALLOC(sizeof(sc_vec3) * L.n);
+	lr = SC_MALLOC(sizeof(double) * L.n);
+	lcos = SC_MALLOC(sizeof(double) * L.n);
+	lfirst = SC_MALLOC(sizeof(int) * (L.n + 1));
+	ncv = 0;
+	for (int i = 0; i < L.n; i++)
+	{
+		const sc_region *r = L.leaf[i];
+
+		lfirst[i] = ncv;
+		if (r->kind == SC_REGION_CONE)
+		{
+			lc[i] = r->center;
+			lr[i] = fmax(r->radius, 0);
+		}
+		else
+		{
+			/* its vertices' cap holds it, being less than a hemisphere */
+			sc_vec3		g = {0, 0, 0};
+
+			for (int e = 0; e < r->nv; e++)
+				g = (sc_vec3) {g.x + r->v[e].x, g.y + r->v[e].y, g.z + r->v[e].z};
+			lc[i] = vnormalize(g);
+			lr[i] = 0;
+			for (int e = 0; e < r->nv; e++)
+				lr[i] = fmax(lr[i], sc_angle(lc[i], r->v[e]));
+		}
+		lr[i] += 4 * SC_BND_EPS;
+		lcos[i] = cos(fmin(lr[i], M_PI));
+		if (r->kind == SC_REGION_CONE)
+		{
+			bnd_curve  *q = &cv[ncv];
+			sc_vec3		w = fabs(r->center.z) < 0.9 ? (sc_vec3) {0, 0, 1} : (sc_vec3) {1, 0, 0};
+
+			/* no boundary: empty, a point, or the whole sky */
+			if (r->radius <= 0 || r->radius >= M_PI)
+				continue;
+			q->c = r->center;
+			q->e1 = vnormalize(sc_cross(w, q->c));
+			q->e2 = sc_cross(q->c, q->e1);
+			q->k = cos(r->radius);
+			q->s = sin(r->radius);
+			q->omk = 2 * sin(r->radius / 2) * sin(r->radius / 2);
+			q->rho = r->radius;
+			q->len = 2 * M_PI;
+			q->great = 0;
+			q->leaf = i;
+			q->bc = r->center;
+			q->br = r->radius;
+			ncv++;
+			continue;
+		}
+		for (int e = 0; e < r->nv; e++)
+		{
+			bnd_curve  *q = &cv[ncv++];
+			sc_vec3		va = r->v[e],
+						vb = r->v[(e + 1) % r->nv];
+
+			q->c = r->n[e];
+			q->e1 = va;
+			q->e2 = sc_cross(q->c, va);
+			q->k = 0;
+			q->s = 1;
+			q->omk = 1;
+			q->rho = M_PI / 2;
+			q->len = atan2(sc_dot(vb, q->e2), sc_dot(vb, q->e1));
+			q->great = 1;
+			q->ve = vb;
+			q->leaf = i;
+			q->bc = vnormalize((sc_vec3) {va.x + vb.x, va.y + vb.y, va.z + vb.z});
+			q->br = q->len / 2;
+		}
+	}
+	lfirst[L.n] = ncv;
+	/* which pieces' caps meet: no other pair of curves can cross */
+	lmeet = SC_MALLOC(L.n * L.n);
+	for (int i = 0; i < L.n; i++)
+		for (int j = i; j < L.n; j++)
+			lmeet[i * L.n + j] = lmeet[j * L.n + i] =
+				(char) (sc_angle(lc[i], lc[j]) <= lr[i] + lr[j]);
+
+	ts = SC_MALLOC(sizeof(double) * tcap);
+	lin = SC_MALLOC(L.n);
+	twin = SC_MALLOC(L.n);
+	near = SC_MALLOC(L.n);
+	for (int i = 0; i < ncv; i++)
+	{
+		bnd_curve  *q = &cv[i];
+		int			nt = 0;
+
+		/* cut it where other pieces' boundaries cross it or their vertices lie on it */
+		bnd_push(&ts, &nt, &tcap, 0);
+		bnd_push(&ts, &nt, &tcap, q->len);
+		for (int j = 0; j < ncv; j++)
+		{
+			sc_vec3		x[2];
+			int			nx;
+
+			if (cv[j].leaf == q->leaf || !lmeet[q->leaf * L.n + cv[j].leaf])
+			{
+				j = lfirst[cv[j].leaf + 1] - 1;		/* the rest of that piece */
+				continue;
+			}
+			if (sc_angle(q->bc, cv[j].bc) > q->br + cv[j].br + 4 * SC_BND_EPS)
+				continue;
+			nx = bnd_same_circle(q, &cv[j]) ? 0 : bnd_cross(q, &cv[j], x);
+			if (nx == 2 && sc_angle(x[0], x[1]) < 1e-3 && bnd_gap(q, &cv[j], x) < SC_BND_TOUCH)
+				nx = 0;			/* touching: neither side changes */
+			for (int s = 0; s < nx; s++)
+			{
+				double		t = bnd_param(q, x[s]),
+							u = bnd_param(&cv[j], x[s]);
+
+				if (t >= 0 && u >= 0)
+					bnd_push(&ts, &nt, &tcap, t);
+			}
+			/* a vertex: an edge's start (its end is the next edge's start) */
+			if (cv[j].great)
+			{
+				sc_vec3		v = cv[j].e1;
+				double		off = q->great ? fabs(asin(fmin(1, fmax(-1, sc_dot(v, q->c)))))
+					: fabs(sc_angle(v, q->c) - q->rho);
+
+				if (off < 2 * SC_BND_EPS)
+				{
+					double		t = bnd_param(q, v);
+
+					if (t >= 0)
+						bnd_push(&ts, &nt, &tcap, t);
+				}
+			}
+		}
+		qsort(ts, nt, sizeof(double), dbl_cmp);
+
+		for (int k = 0; k + 1 < nt; k++)
+		{
+			double		t0 = ts[k],
+						t1 = ts[k + 1],
+						sign;
+			sc_vec3		mid,
+						pa,
+						pb;
+			int			in,
+						out,
+						dup = 0,
+						npc;
+
+			if (t1 - t0 < 1e-15)
+				continue;
+			mid = bnd_point(q, (t0 + t1) / 2);
+
+			/*
+			 * The composite just inside this piece (left of the arc) and just
+			 * outside it: every other piece as it is at the midpoint, except
+			 * one whose boundary runs along this very arc, which is inside on
+			 * the same side as this piece or the opposite one.  When several
+			 * pieces share the arc, the first of them gives it.
+			 */
+			for (int j = 0; j < L.n; j++)
+			{
+				twin[j] = 0;
+				near[j] = j != q->leaf && sc_dot(mid, lc[j]) >= lcos[j];
+			}
+			for (int j = 0; j < L.n && !dup; j++)
+			{
+				if (!near[j])
+					continue;
+				for (int f = lfirst[j]; f < lfirst[j + 1] && !twin[j]; f++)
+				{
+					int			sgn;
+
+					if (sc_angle(mid, cv[f].bc) > cv[f].br + 4 * SC_BND_EPS ||
+						(sgn = bnd_same_circle(q, &cv[f])) == 0 || bnd_param(&cv[f], mid) < 0)
+						continue;
+					twin[j] = (signed char) sgn;
+					dup = j < q->leaf;
+				}
+			}
+			if (dup)
+				continue;
+			for (int side = 0; side < 2; side++)
+			{
+				int			kk = 0;
+
+				for (int j = 0; j < L.n; j++)
+					lin[j] = (j == q->leaf) ? (side == 0)
+						: twin[j] ? (twin[j] > 0) == (side == 0)
+						: !near[j] ? 0
+						: (side == 0 ? bnd_leaf_in(L.leaf[j], mid) : lin[j]);
+				if (side == 0)
+					in = bnd_eval(z, lin, &kk);
+				else
+					out = bnd_eval(z, lin, &kk);
+			}
+			if (in == out)
+				continue;
+			sign = in ? 1 : -1;
+
+			/* the arc in pieces of at most a quarter turn */
+			npc = (int) ceil((t1 - t0) / (M_PI / 2));
+			pa = bnd_point(q, t0);
+			for (int p = 1; p <= npc; p++)
+			{
+				double		dt = (t1 - t0) / npc,
+							da;
+				sc_vec3		ab;
+
+				pb = (p == npc) ? bnd_point(q, t1) : bnd_point(q, t0 + p * dt);
+				da = bnd_tri(P, pa, pb);
+				if (!q->great)
+					da += dt * q->omk - bnd_tri(q->c, pa, pb);
+				a += sign * da;
+				ab = sc_cross((sc_vec3) {pa.x - P.x, pa.y - P.y, pa.z - P.z},
+							  (sc_vec3) {pb.x - pa.x, pb.y - pa.y, pb.z - pa.z});
+				da = q->s * q->s * bnd_tms(dt);
+				m.x += sign * 0.5 * (da * q->c.x + ab.x);
+				m.y += sign * 0.5 * (da * q->c.y + ab.y);
+				m.z += sign * 0.5 * (da * q->c.z + ab.z);
+				pa = pb;
+			}
+		}
+	}
+
+	/*
+	 * The region lies in its bounding cap, so its area cannot exceed the
+	 * cap's; anything else means the cuts or the point tests went wrong (a
+	 * degenerate input the tolerances do not cover), and the cells decide.
+	 */
+	if (a > -1e-12 && a <= 2 * M_PI * (1 - cos(R)) * (1 + 1e-9) + 1e-15)
+	{
+		*area = fmax(a, 0);
+		*moment = m;
+		ok = 1;
+	}
+done:
+	if (near)
+		SC_FREE(near);
+	if (lmeet)
+		SC_FREE(lmeet);
+	if (lc)
+		SC_FREE(lc);
+	if (lr)
+		SC_FREE(lr);
+	if (lcos)
+		SC_FREE(lcos);
+	if (lfirst)
+		SC_FREE(lfirst);
+	if (lin)
+		SC_FREE(lin);
+	if (twin)
+		SC_FREE(twin);
+	if (ts)
+		SC_FREE(ts);
+	if (cv)
+		SC_FREE(cv);
+	if (L.leaf)
+		SC_FREE(L.leaf);
+	return ok;
+}
+
+/* what the set operations leave undecided: from the boundary, else over cells */
+static void
+overlap_measure(const sc_region *z, double *area, sc_vec3 *moment, double *err)
+{
+	if (boundary_measure(z, area, moment))
+	{
+		*err = 0;
+		return;
+	}
+	sc_region_integrate(z, area, moment, err);
+}
+
+/*
+ * Area and moment exactly.  The set operations decide what they can, and
+ * what they leave is measured from its boundary (boundary_measure()) when it
+ * is of cones and polygons within a hemisphere, else over cells:
  *
  * - a cone, polygon or MOC: its own area; its moment in closed form (a cone),
  *   from its edges (a polygon) or from its cells (a MOC);
  * - NOT: the sphere's (area 4 pi, moment 0) less its operand's;
  * - UNION: the pieces fall into groups that meet one another; a group of one
  *   piece is that piece, a piece inside another of its group is dropped, and
- *   only a group still of several pieces is integrated, over its own
- *   bounding cap;
+ *   a group still of several pieces is measured on its own, from its
+ *   boundary or over cells;
  * - INTERSECTION: nothing if two operands miss each other, the operand inside
  *   all the others if there is one;
  * - DIFFERENCE: the first operand if the second misses it, nothing if the
- *   second holds it, their difference if the first holds the second.
+ *   second holds it, their difference if the first holds the second;
  *
- * Integrating a whole composite over one cap sets its cells by the cap's
- * size, which pieces far apart make coarse next to each piece.  *err is the
- * integrated pieces' bound, 0 when nothing was integrated.  Whether pieces
- * meet or hold one another is decided as INTERSECTS and CONTAINS decide it
- * (to 1e-4 of the smallest piece where the operands do not decide it), so an
- * overlap below that is not subtracted.
+ * so only overlapping pieces with a MOC among them, or larger than a
+ * hemisphere, are integrated.  *err is the integrated parts' bound, 0 when
+ * nothing was integrated.  Whether pieces meet or hold one another is decided
+ * as INTERSECTS and CONTAINS decide it: exactly between cones and polygons,
+ * over cells to 1e-4 of the smallest piece between composites, which is why
+ * a composite of composites is measured from its boundary first, where it
+ * can be, and an overlap thinner than that is not subtracted only where it
+ * cannot.
  */
 static void region_measure(const sc_region *z, double *area, sc_vec3 *moment, double *err);
 
@@ -2598,7 +3295,7 @@ union_measure(const sc_region *z, double *area, sc_vec3 *moment, double *err)
 			u.nkids = ns;
 			u.kids = sub;
 			u.area = est;		/* an upper bound, as the cost model's */
-			sc_region_integrate(&u, &a, &m, &e);
+			overlap_measure(&u, &a, &m, &e);
 			*area += a;
 			moment->x += m.x;
 			moment->y += m.y;
@@ -2621,6 +3318,22 @@ region_measure(const sc_region *z, double *area, sc_vec3 *moment, double *err)
 	{
 		prim_measure(z, area, moment);
 		return;
+	}
+	/*
+	 * Operands that are cones and polygons are decided exactly below (their
+	 * INTERSECTS and CONTAINS are geometric), and faster than the boundary
+	 * when they miss or hold one another.  Composite operands would be
+	 * decided over cells, to 1e-4 of the smallest piece: their boundary
+	 * first.
+	 */
+	if (z->kind != SC_REGION_NOT)
+	{
+		int			plain = 1;
+
+		for (int i = 0; i < z->nkids && plain; i++)
+			plain = !SC_REGION_IS_COMPOSITE(&z->kids[i]) && !SC_REGION_IS_MOC(&z->kids[i]);
+		if (!plain && boundary_measure(z, area, moment))
+			return;
 	}
 	switch (z->kind)
 	{
@@ -2668,7 +3381,7 @@ region_measure(const sc_region *z, double *area, sc_vec3 *moment, double *err)
 		default:
 			break;
 	}
-	sc_region_integrate(z, area, moment, err);
+	overlap_measure(z, area, moment, err);
 }
 
 void

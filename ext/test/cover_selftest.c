@@ -300,6 +300,99 @@ make_leaf(sc_region *r, double cra, double cde, double size)
 	}
 }
 
+/*
+ * Reference areas for the overlap tests, sharing no code with cover.c: convex
+ * polygons as long double vertex lists, clipped by a polygon's half-spaces
+ * (Sutherland-Hodgman) and measured by Girard's theorem over a fan.
+ */
+typedef struct { long double x, y, z; } lvec;
+typedef struct { int n; lvec v[32]; } lpoly;
+
+static long double ldot(lvec a, lvec b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static lvec lcross(lvec a, lvec b) { return (lvec) {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+
+static lpoly
+lpoly_of(const sc_region *r)
+{
+	lpoly p = {0};
+
+	p.n = r->nv;
+	for (int i = 0; i < r->nv; i++)
+		p.v[i] = (lvec) {r->v[i].x, r->v[i].y, r->v[i].z};
+	return p;
+}
+
+static double
+lpoly_area(const lpoly *p)
+{
+	long double a = 0;
+
+	for (int i = 1; i + 1 < p->n; i++)
+	{
+		lvec u = p->v[0], v = p->v[i], w = p->v[i + 1];
+		a += 2 * atan2l(ldot(u, lcross(v, w)), 1 + ldot(u, v) + ldot(v, w) + ldot(w, u));
+	}
+	return (double) a;
+}
+
+/* p clipped by the half-spaces n . x >= 0 of polygons b and (if given) c */
+static double
+lpoly_area_clipped(lpoly p, const sc_region *b, const sc_region *c)
+{
+	for (int pass = 0; pass < 2; pass++)
+	{
+		const sc_region *r = pass ? c : b;
+
+		if (r == NULL)
+			continue;
+		for (int e = 0; e < r->nv && p.n > 0; e++)
+		{
+			lvec nn = {r->n[e].x, r->n[e].y, r->n[e].z};
+			lpoly o = {0};
+
+			for (int i = 0; i < p.n; i++)
+			{
+				lvec a = p.v[i], bb = p.v[(i + 1) % p.n];
+				long double da = ldot(nn, a), db = ldot(nn, bb);
+
+				if (da >= 0)
+					o.v[o.n++] = a;
+				if ((da >= 0) != (db >= 0))
+				{
+					long double w = da - db, len;
+					lvec x = {(da * bb.x - db * a.x) / w, (da * bb.y - db * a.y) / w, (da * bb.z - db * a.z) / w};
+
+					len = sqrtl(ldot(x, x));
+					o.v[o.n++] = (lvec) {x.x / len, x.y / len, x.z / len};
+				}
+			}
+			p = o;
+		}
+	}
+	return p.n >= 3 ? lpoly_area(&p) : 0;
+}
+
+/*
+ * The intersection of two caps (radii r1, r2, centres d apart): two sectors
+ * less twice the triangle (centre, centre, crossing), its angles by the
+ * half-angle formula and its excess by l'Huilier's, so that nothing cancels
+ * for small caps.
+ */
+static double
+cap_lens(double r1, double r2, double d)
+{
+	long double a = r1, b = r2, c = d, s = (a + b + c) / 2, p1, p2, E;
+
+	if (d >= r1 + r2)
+		return 0;
+	if (d <= fabs(r1 - r2))
+		return 4 * M_PI * pow(sin(fmin(r1, r2) / 2), 2);
+	p1 = 2 * atan2l(sqrtl(sinl(s - a) * sinl(s - c)), sqrtl(sinl(s) * sinl(s - b)));
+	p2 = 2 * atan2l(sqrtl(sinl(s - b) * sinl(s - c)), sqrtl(sinl(s) * sinl(s - a)));
+	E = 4 * atanl(sqrtl(tanl(s / 2) * tanl((s - a) / 2) * tanl((s - b) / 2) * tanl((s - c) / 2)));
+	return (double) (4 * p1 * sinl(a / 2) * sinl(a / 2) + 4 * p2 * sinl(b / 2) * sinl(b / 2) - 2 * E);
+}
+
 /* a random composite of depth <= depth round (cra, cde) */
 static int
 make_composite(sc_region *r, double cra, double cde, double size, int depth)
@@ -1215,8 +1308,9 @@ integration:
 	 * compute them) against what does not share its code: a cap's area
 	 * 2 pi (1 - cos r) and moment c pi sin^2 r, a polygon's exact area, and
 	 * inclusion-exclusion, A + B = (A u B) + (A n B), for both.  Each must
-	 * hold within the error bounds returned.  Overlapping cones still go
-	 * through the integration over cells, so this tests it too.
+	 * hold within the error bounds returned, which are 0 now that
+	 * overlapping cones are measured from their boundary; the cells are
+	 * tested below.
 	 */
 	{
 		int nint = getenv("SC_SELFTEST_NINT") ? atoi(getenv("SC_SELFTEST_NINT")) : 300,
@@ -1237,8 +1331,8 @@ integration:
 			clock_t t1;
 
 			vec_radec(cb, &bra, &bde);
-			Aa = 2 * M_PI * (1 - cos(ra_ * M_PI / 180));
-			Ab = 2 * M_PI * (1 - cos(rb_ * M_PI / 180));
+			Aa = 4 * M_PI * pow(sin(ra_ * M_PI / 360), 2);	/* not 1 - cos: it cancels */
+			Ab = 4 * M_PI * pow(sin(rb_ * M_PI / 360), 2);
 			Ma = sc_scale(ca, M_PI * pow(sin(ra_ * M_PI / 180), 2));
 			Mb = sc_scale(cb, M_PI * pow(sin(rb_ * M_PI / 180), 2));
 
@@ -1279,7 +1373,7 @@ integration:
 			/* an annulus: exact */
 			{
 				double rin = ra_ * (0.2 + 0.6 * urand());
-				double Ain = 2 * M_PI * (1 - cos(rin * M_PI / 180));
+				double Ain = 4 * M_PI * pow(sin(rin * M_PI / 360), 2);
 				sc_vec3 Md;
 
 				sc_region_cone(&k[0], cra, cde, ra_, true); sc_region_cone(&k[1], cra, cde, rin, true);
@@ -1516,7 +1610,7 @@ integration:
 			sc_region_free(&u);
 		}
 
-		/* a far piece beside an overlapping pair: the pair's integral plus the piece */
+		/* a far piece beside an overlapping pair: the pair's lens plus the piece */
 		for (int q = 0; q < 20; q++)
 		{
 			double r = pow(10, -2 + 1.5 * urand()), cra = 360 * urand(), cde = 60 * urand() - 30;
@@ -1537,7 +1631,9 @@ integration:
 				sc_region_measure(&u3, &a3, &m3, &e3);
 				sc_region_measure(&u2, &a2, &m2, &e2);
 				nexact++;
-				if (e2 <= 0 || fabs(e3 - e2) > 1e-15 || fabs(a3 - (a2 + want_far)) > 1e-12 * a3)
+				if (e2 != 0 || e3 != 0 || fabs(a3 - (a2 + want_far)) > 1e-10 * a3 ||
+					fabs(a2 - (k2[0].area + k2[1].area - cap_lens(r * M_PI / 180, r * M_PI / 180,
+								sc_angle(k2[0].center, k2[1].center)))) > 1e-9 * a2)
 				{
 					bad_exact++;
 					printf("FAR PIECE OFF q=%d: %.15g vs %.15g + %.15g (err %g, %g)\n", q, a3, a2, want_far, e3, e2);
@@ -1555,6 +1651,240 @@ integration:
 			   1e3 * (double) t_brute / CLOCKS_PER_SEC / (nrand > 0 ? nrand : 1),
 			   nexact, bad_rand, bad_exact);
 		failures += bad_rand + bad_exact;
+	}
+
+	/*
+	 * Overlaps measured from the boundary, against references that share no
+	 * code with it: convex polygons clipped by one another (Sutherland-Hodgman
+	 * in long double) and the spherical lens of two caps in closed form.  The
+	 * polygons are boxes with corners on a coarse lattice, so that edges run
+	 * along one another, vertices sit on other boxes' edges and corners
+	 * coincide, as tiles and masks do; the cones include tangent pairs.  Then
+	 * a tiling with shared edges, and the reported cases.
+	 */
+	{
+		int nbox = getenv("SC_SELFTEST_NBOX") ? atoi(getenv("SC_SELFTEST_NBOX")) : 2000,
+			bad = 0, nmeas_ = 0, nint_ = 0;
+		double worst_box = 0, worst_cone = 0, worst_us = 0, worst_int = 0;
+
+		for (int q = 0; q < nbox; q++)
+		{
+			double sizes[] = {0.01, 0.1, 1.0}, decs[] = {0, 35, -60};
+			double s = sizes[q % 3], d0 = decs[(q / 3) % 3] + (q % 2 ? 0.37 * s : 0), r0 = 360 * urand();
+			sc_region b[3], z;
+			double bra[3][4], bde[3][4];
+			lpoly lb[3];
+			double A[3], I[3][3], I3, want, got, e, us;
+			sc_vec3 m;
+
+			for (int i = 0; i < 3; i++)
+			{
+				int x0 = (int) (4 * urand()), x1 = x0 + 1 + (int) ((4 - x0) * urand()),
+					y0 = (int) (4 * urand()), y1 = y0 + 1 + (int) ((4 - y0) * urand());
+				double *pra = bra[i], *pde = bde[i], k = s / 4 / cos(d0 * M_PI / 180);
+
+				pra[0] = r0 + x0 * k; pde[0] = d0 + y0 * s / 4;
+				pra[1] = r0 + x1 * k; pde[1] = d0 + y0 * s / 4;
+				pra[2] = r0 + x1 * k; pde[2] = d0 + y1 * s / 4;
+				pra[3] = r0 + x0 * k; pde[3] = d0 + y1 * s / 4;
+				if (sc_region_poly(&b[i], 4, pra, pde, true) != NULL)
+					abort();
+				lb[i] = lpoly_of(&b[i]);
+				A[i] = lpoly_area(&lb[i]);
+			}
+			for (int i = 0; i < 3; i++)
+				for (int j = 0; j < 3; j++)
+					I[i][j] = lpoly_area_clipped(lb[i], &b[j], NULL);
+			I3 = lpoly_area_clipped(lb[0], &b[1], &b[2]);
+
+			for (int op = 0; op < 5; op++)
+			{
+				sc_region k3[3], nb;
+
+				for (int i = 0; i < 3; i++)
+					sc_region_poly(&k3[i], 4, bra[i], bde[i], true);
+				switch (op)
+				{
+					case 0:
+						sc_region_combine(&z, SC_REGION_UNION, k3, 2);
+						want = A[0] + A[1] - I[0][1];
+						sc_region_free(&k3[2]);
+						break;
+					case 1:
+						sc_region_combine(&z, SC_REGION_INTERSECTION, k3, 2);
+						want = I[0][1];
+						sc_region_free(&k3[2]);
+						break;
+					case 2:
+						sc_region_combine(&z, SC_REGION_DIFFERENCE, k3, 2);
+						want = A[0] - I[0][1];
+						sc_region_free(&k3[2]);
+						break;
+					case 3:
+						sc_region_combine(&z, SC_REGION_UNION, k3, 3);
+						want = A[0] + A[1] + A[2] - I[0][1] - I[0][2] - I[1][2] + I3;
+						break;
+					default:
+						/* A and not B, and C: a NOT inside, three pieces */
+						sc_region_combine(&nb, SC_REGION_NOT, &k3[1], 1);
+						k3[1] = nb;
+						sc_region_combine(&z, SC_REGION_INTERSECTION, k3, 3);
+						want = I[0][2] - I3;
+						break;
+				}
+				{
+					clock_t t1 = clock();
+
+					for (int rep = 0; rep < 10; rep++)
+						sc_region_measure(&z, &got, &m, &e);
+					us = 1e6 * (double) (clock() - t1) / CLOCKS_PER_SEC / 10;
+				}
+				nmeas_++;
+				if (us > worst_us)
+					worst_us = us;
+				{
+					double rel = fabs(got - want) / fmax(A[0], fmax(A[1], A[2]));
+
+					if (rel > worst_box)
+						worst_box = rel;
+					/* edges within 1e-10 rad of a line are taken as on it */
+					if (rel > 1e-7 || e != 0)
+					{
+						bad++;
+						if (bad < 10 || (getenv("SC_VERBOSE") && rel > 1e-6))
+							printf("LATTICE BOXES OFF q=%d op %d size %g dec %g: %.15g vs %.15g (%.2g, err %g)\n",
+								   q, op, s, d0, got, want, rel, e);
+					}
+				}
+				/*
+				 * The cells, what a composite with a MOC still gets: within the
+				 * bound returned, and where the overlap is compact within 2e-4,
+				 * box edges along RA and Dec included (not slivers, whose bound
+				 * is their area or more).
+				 */
+				if (op < 2 && q % 4 == 0 && I[0][1] > 0 && want > 1e-3 * fmax(A[0], A[1]))
+				{
+					double ai, ei;
+					sc_vec3 mi;
+
+					sc_region_integrate(&z, &ai, &mi, &ei);
+					nint_++;
+					/* within its bound always; within 2e-4 where it is compact */
+					int compact = want > 0.25 * fmax(A[0], A[1]);
+
+					if (compact && fabs(ai - want) / want > worst_int)
+						worst_int = fabs(ai - want) / want;
+					if ((compact && fabs(ai - want) > 2e-4 * want) || fabs(ai - want) > ei)
+					{
+						bad++;
+						if (bad < 10)
+							printf("LATTICE BOXES INTEGRATED OFF q=%d op %d size %g dec %g: %.15g vs %.15g (bound %g)\n",
+								   q, op, s, d0, ai, want, ei);
+					}
+				}
+				sc_region_free(&z);
+			}
+			for (int i = 0; i < 3; i++)
+				sc_region_free(&b[i]);
+		}
+
+		/* cone pairs, tangent ones among them, against the lens */
+		for (int q = 0; q < 1000; q++)
+		{
+			double r1 = pow(10, -4 + 4.2 * urand()) * M_PI / 180, r2 = r1 * pow(10, urand() - 0.5),
+				d = (q % 4 == 0) ? r1 + r2 : (q % 4 == 1) ? fabs(r1 - r2) : (r1 + r2) * 1.02 * urand();
+			double ra1 = 360 * urand(), de1 = 160 * urand() - 80, ra2, de2, A1, A2, L, au, ai, e, rel;
+			sc_vec3 c1 = sc_radec2vec(ra1, de1), c2 = point_at(c1, d, 2 * M_PI * urand()), mu, mi, M;
+			sc_region k[2], z;
+			clock_t t1;
+
+			if (r2 > 1.4)
+				continue;
+			vec_radec(c2, &ra2, &de2);
+			c2 = sc_radec2vec(ra2, de2);
+			d = sc_angle(c1, c2);
+			A1 = 4 * M_PI * pow(sin(r1 / 2), 2);
+			A2 = 4 * M_PI * pow(sin(r2 / 2), 2);
+			L = cap_lens(r1, r2, d);
+			t1 = clock();
+			sc_region_cone(&k[0], ra1, de1, r1 * 180 / M_PI, true);
+			sc_region_cone(&k[1], ra2, de2, r2 * 180 / M_PI, true);
+			sc_region_combine(&z, SC_REGION_UNION, k, 2);
+			sc_region_measure(&z, &au, &mu, &e);
+			sc_region_free(&z);
+			sc_region_cone(&k[0], ra1, de1, r1 * 180 / M_PI, true);
+			sc_region_cone(&k[1], ra2, de2, r2 * 180 / M_PI, true);
+			sc_region_combine(&z, SC_REGION_INTERSECTION, k, 2);
+			sc_region_measure(&z, &ai, &mi, &e);
+			sc_region_free(&z);
+			if (1e6 * (double) (clock() - t1) / CLOCKS_PER_SEC / 2 > worst_us)
+				worst_us = 1e6 * (double) (clock() - t1) / CLOCKS_PER_SEC / 2;
+			nmeas_ += 2;
+			/* tangent pairs: the lens is 0 or the smaller cap, to the tolerances */
+			rel = fmax(fabs(au - (A1 + A2 - L)), fabs(ai - L)) / fmax(A1, A2);
+			M = sc_add(sc_add(sc_scale(c1, M_PI * pow(sin(r1), 2)), sc_scale(c2, M_PI * pow(sin(r2), 2))),
+					   sc_scale(sc_add(mu, mi), -1));
+			if (rel > worst_cone)
+				worst_cone = rel;
+			if (rel > (q % 4 < 2 ? 1e-8 : 1e-9) || sqrt(sc_dot(M, M)) > 1e-9 * (A1 + A2))
+			{
+				bad++;
+				if (bad < 10 || (getenv("SC_VERBOSE") && rel > 1e-6))
+					printf("CONE PAIR OFF q=%d r %g %g d %g: union %.15g vs %.15g, intersection %.15g vs %.15g\n",
+						   q, r1, r2, d, au, A1 + A2 - L, ai, L);
+			}
+		}
+
+		/* a tiling with shared edges and corners: the tiles' sum, a hole, a row */
+		for (int q = 0; q < 6; q++)
+		{
+			double s = (q % 3 == 0) ? 0.01 : (q % 3 == 1) ? 0.1 : 1, d0 = q < 3 ? -0.5 * s : 40, r0 = 360 * urand();
+			int nx = 4, ny = 3;
+			sc_region t[12], all, z, kids[2];
+			double sum = 0, a, e, tra[12][4], tde[12][4];
+			sc_vec3 m;
+
+			for (int j = 0; j < ny; j++)
+				for (int i = 0; i < nx; i++)
+				{
+					double k = s / cos(d0 * M_PI / 180), *pra = tra[j * nx + i], *pde = tde[j * nx + i];
+
+					pra[0] = r0 + i * k; pra[1] = r0 + (i + 1) * k; pra[2] = pra[1]; pra[3] = pra[0];
+					pde[0] = d0 + j * s; pde[1] = pde[0]; pde[2] = d0 + (j + 1) * s; pde[3] = pde[2];
+					sc_region_poly(&t[j * nx + i], 4, pra, pde, true);
+					sum += t[j * nx + i].area;
+				}
+			{
+				double a5 = t[5].area;
+
+				sc_region_combine(&all, SC_REGION_UNION, t, nx * ny);
+				sc_region_measure(&all, &a, &m, &e);
+				nmeas_++;
+				if (fabs(a - sum) > 1e-9 * sum || e != 0)
+				{
+					bad++;
+					printf("TILING OFF size %g: %.15g vs %.15g (err %g)\n", s, a, sum, e);
+				}
+				/* the tiling less an inner tile: a hole flush with four tiles */
+				kids[0] = all;
+				sc_region_poly(&kids[1], 4, tra[5], tde[5], true);
+				sc_region_combine(&z, SC_REGION_DIFFERENCE, kids, 2);
+				sc_region_measure(&z, &a, &m, &e);
+				nmeas_++;
+				if (fabs(a - (sum - a5)) > 1e-9 * sum || e != 0)
+				{
+					bad++;
+					printf("TILING LESS A TILE OFF size %g: %.15g vs %.15g (err %g)\n", s, a, sum - a5, e);
+				}
+				sc_region_free(&z);
+			}
+		}
+
+		printf("overlaps from the boundary: %d measures; lattice boxes worst %.2g, cone pairs worst %.2g of the "
+			   "larger piece; slowest %.0f us; %d of them integrated over cells instead, all within their bounds: "
+			   "worst %.2g of the area where compact; "
+			   "off %d\n", nmeas_, worst_box, worst_cone, worst_us, nint_, worst_int, bad);
+		failures += bad;
 	}
 
 	printf("%s (%d false negatives)\n", failures ? "FAILED" : "ALL OK", failures);

@@ -59,9 +59,24 @@ rows. Run against v0.42, it flags v0.44's regression (1.21 [1.13, 1.30]).
   the same region, within both bounds, and 88 cases that must be exact: rows
   of 2 to 16 detector boxes at gaps of 0.0014° to 10°, a field less an inner
   mask, an intersection with an operand inside the other, disjoint cones
-  (area and moment), and a far piece beside an overlapping pair
-  (`SC_SELFTEST_INT=1`, with `SC_SELFTEST_NINT` and `SC_SELFTEST_NMEAS`, runs
-  only these). Current run: **0 false negatives**.
+  (area and moment), and a far piece beside an overlapping pair (its pair
+  against the spherical lens). Then overlaps measured from the boundary
+  against references in long double that share no code with it: 2,000
+  triples of boxes with corners on a coarse lattice (0.01°, 0.1° and 1°, at
+  the equator, 35° and −60°), so that edges run along one another, vertices
+  sit on other boxes' edges and corners coincide, each as a union of two, an
+  intersection, a difference, a union of three and `A ∩ NOT B ∩ C`, against
+  Sutherland–Hodgman clipping and inclusion–exclusion (worst 7·10⁻⁸ of the
+  larger box, from edges within 20 µas taken as one line); 1,000 circle
+  pairs, a quarter of them tangent outside and a quarter inside, against the
+  lens by half-angle and l'Huilier formulas (worst 10⁻¹¹), with their
+  moments; and a 4×3 tiling with shared edges, alone and less an inner tile,
+  against the tiles' sum. Some of the box overlaps are integrated over cells
+  too, as a composite with a MOC still is: each within its bound, and the
+  compact ones within 2·10⁻⁴ (worst 1.3·10⁻⁴). The slowest measure takes
+  about 50 µs (`SC_SELFTEST_INT=1`, with `SC_SELFTEST_NINT`,
+  `SC_SELFTEST_NMEAS` and `SC_SELFTEST_NBOX`, runs only these). Current run:
+  **0 false negatives**.
 
 **SQL regression** — `make installcheck` in `ext/`, against a running server:
 
@@ -166,7 +181,11 @@ rows. Run against v0.42, it flags v0.44's regression (1.21 [1.13, 1.30]).
   composite's membership against the boolean combination of its pieces,
   region-to-region answers that can be checked by hand (a circle in an
   annulus's hole, one across the gap between a union's pieces, nested NOTs),
-  AREA and CENTROID against exact values, and STC-S `BOX`. A constant composite on the catalogue index (eight fixed
+  AREA and CENTROID against exact values (overlapping boxes against the
+  polygon their overlap is, overlapping circles against the spherical lens,
+  three beams by inclusion–exclusion, a tiling, a mask across a tile's edge,
+  all to 10⁻⁹ or better; a box and a MOC through the cells, to 2·10⁻⁴), and
+  STC-S `BOX`. A constant composite on the catalogue index (eight fixed
   shapes and 40 random ones) must give the exact test's and the sequential
   scan's rows, and take the custom scan as a top-level condition (from a
   `skypos` column or from `ra`/`dec`, alone or with another condition) and the
