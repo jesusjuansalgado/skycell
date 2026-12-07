@@ -59,6 +59,23 @@ The numbers come from randomized paired trials on PostgreSQL 18.6, on 10M-row
 catalogues (synthetic, resampled from the Gaia DR3 density field, and real DR3
 positions) and a 50M-row one; see [Performance](#performance).
 
+## See it on the sky: skycell explorer
+
+[skycell explorer](https://github.com/jesusjuansalgado/skycell-explorer) is a
+web app that runs every query on skycell, pgSphere and Q3C side by side, over
+one catalogue and one table of footprints. It draws the answers on the sky
+and shows each engine's timing, query plan and row-by-row agreement with the
+others. Its showcase queries cover cone searches, cross-matches, convex and
+non-convex polygons, composite regions, MOCs and stored ObsCore footprints.
+You can also load your own catalogue and footprints.
+
+![skycell explorer: a survey field less three bright-star masks drawn on the sky, with skycell's, pgSphere's and Q3C's timings and plans below and the matching rows](docs/images/explorer-masked-field.jpg)
+
+*A 0.6° survey field less three bright-star masks, written as one STC-S
+region: `DIFFERENCE ICRS (BOX … UNION (CIRCLE … CIRCLE … CIRCLE …))`. All three
+engines return the same 4,311 rows, but pgSphere and Q3C need one predicate
+per mask. Timings come from one laptop.*
+
 ## Documentation
 
 Tutorials, each a sequence of SQL that runs as written on an empty database
